@@ -853,9 +853,10 @@ async def test_check_unavailable_entities_global(hass: HomeAssistant) -> None:
     assert "sensor.diag" not in result.detail
 
 
-def _zwave_entry(server_version: str | None):
+def _zwave_entry(server_version: str | None, title: str = "Z-Wave JS"):
     """A loaded zwave_js config entry whose client reports `server_version`."""
     entry = MagicMock()
+    entry.title = title
     if server_version is None:
         entry.runtime_data.client.version = None
     else:
@@ -877,7 +878,7 @@ async def test_server_version_meets_minimum(hass: HomeAssistant) -> None:
     """A new enough server passes and the detail names the running version."""
     result = await _run_server_version(hass, [_zwave_entry("3.12.0")], integration="zwave_js", pattern="3.12.0")
     assert result.passed is True
-    assert "Running zwave-js-server 3.12.0" in result.detail
+    assert result.detail.startswith("OK: running zwave-js-server 3.12.0")
     assert "schema 0-52" in result.detail
     assert "meets the required 3.12.0" in result.detail
 
@@ -886,22 +887,46 @@ async def test_server_version_below_minimum(hass: HomeAssistant) -> None:
     """An old server fails, compared as versions not strings (3.9 < 3.12)."""
     result = await _run_server_version(hass, [_zwave_entry("3.9.1")], integration="zwave_js", pattern="v3.12.0")
     assert result.passed is False
-    assert "Running zwave-js-server 3.9.1" in result.detail
-    assert "BELOW the required 3.12.0" in result.detail
+    assert result.detail.startswith("BELOW: zwave-js-server 3.9.1")
+    assert "below the required 3.12.0" in result.detail
+
+
+async def test_server_version_checks_every_zwave_network(hass: HomeAssistant) -> None:
+    """With two Z-Wave networks, the old one fails the check whatever the order."""
+    entries = [_zwave_entry("3.12.0", "Upstairs"), _zwave_entry("3.9.1", "Barn")]
+    result = await _run_server_version(hass, entries, integration="zwave_js", pattern="3.12.0")
+    assert result.passed is False
+    assert result.detail.startswith("BELOW: Barn: zwave-js-server 3.9.1")
+    assert "Upstairs: zwave-js-server 3.12.0" in result.detail
 
 
 async def test_server_version_not_connected(hass: HomeAssistant) -> None:
-    """No loaded entry with version info is unverified, not a pass."""
+    """A loaded entry without version info is unverified, not a pass."""
     result = await _run_server_version(hass, [_zwave_entry(None)], integration="zwave_js", pattern="3.12.0")
     assert result.passed is False
-    assert "Unverified" in result.detail
+    assert result.detail.startswith("UNVERIFIED: zwave-js-server version not reported")
+
+
+async def test_server_version_not_loaded(hass: HomeAssistant) -> None:
+    """No loaded entry at all is unverified."""
+    result = await _run_server_version(hass, [], integration="zwave_js", pattern="3.12.0")
+    assert result.passed is False
+    assert result.detail.startswith("UNVERIFIED: 'zwave_js' is not loaded")
+
+
+async def test_server_version_missing_minimum(hass: HomeAssistant) -> None:
+    """A task without a minimum must not clear the prerequisite."""
+    result = await _run_server_version(hass, [_zwave_entry("3.12.0")], integration="zwave_js")
+    assert result.passed is False
+    assert result.detail.startswith("UNVERIFIED: no usable minimum version")
+    assert "zwave-js-server 3.12.0" in result.detail
 
 
 async def test_server_version_unsupported_integration(hass: HomeAssistant) -> None:
     """An integration without a reader is reported as unverified."""
     result = await _run_server_version(hass, [], integration="matter", pattern="1.0")
     assert result.passed is False
-    assert "Cannot read the server version for 'matter'" in result.detail
+    assert result.detail.startswith("UNVERIFIED: cannot read a server version for 'matter'")
 
 
 def _fully_entry(name: str, version: str | None):
@@ -928,12 +953,14 @@ async def test_server_version_fully_kiosk_one_tablet_old(hass: HomeAssistant) ->
     entries = [_fully_entry("Kitchen", "1.62.0-play"), _fully_entry("Hall", "1.59.1-play")]
     result = await _run_server_version(hass, entries, integration="fully_kiosk", pattern="1.60")
     assert result.passed is False
+    assert result.detail.startswith("BELOW: Hall: Fully Kiosk Browser 1.59.1-play")
     assert "Kitchen: Fully Kiosk Browser 1.62.0-play" in result.detail
-    assert "BELOW the required 1.60: Hall: Fully Kiosk Browser 1.59.1-play" in result.detail
 
 
-async def test_server_version_fully_kiosk_no_data(hass: HomeAssistant) -> None:
-    """A tablet that has not reported yet is unverified."""
-    result = await _run_server_version(hass, [_fully_entry("Kitchen", None)], integration="fully_kiosk", pattern="1.60")
+async def test_server_version_fully_kiosk_one_tablet_silent(hass: HomeAssistant) -> None:
+    """A tablet with no data makes the check unverified, keeping the known versions."""
+    entries = [_fully_entry("Kitchen", "1.61.4-play"), _fully_entry("Hall", None)]
+    result = await _run_server_version(hass, entries, integration="fully_kiosk", pattern="1.60")
     assert result.passed is False
-    assert "Unverified" in result.detail
+    assert result.detail.startswith("UNVERIFIED: Hall: Fully Kiosk Browser version not reported")
+    assert "Kitchen: Fully Kiosk Browser 1.61.4-play" in result.detail

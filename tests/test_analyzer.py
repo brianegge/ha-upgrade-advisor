@@ -377,3 +377,13 @@ def test_community_section_only_when_issues_present() -> None:
     assert "NEVER count toward BREAKING_CHANGES" in with_issues
     single = build_single_pass_prompt("t", "c", "1", "2", "notes", {}, community_issues="- #1 [zha] Broken")
     assert "<open_issues>" in single
+
+
+def test_summary_prompt_version_check_rule() -> None:
+    """server_version outcomes are told apart and exempt from the line-counting rules."""
+    from custom_components.upgrade_advisor.analyzer import SUMMARY_PROMPT
+
+    assert "VERSION CHECK RULE" in SUMMARY_PROMPT
+    assert '"BELOW:" — a breaking change' in SUMMARY_PROMPT
+    assert "never state a version the detail does not contain" in SUMMARY_PROMPT
+    assert 'plus "BELOW:" server_version checks>' in SUMMARY_PROMPT

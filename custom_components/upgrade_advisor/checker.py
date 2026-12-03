@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import regex
-from awesomeversion import AwesomeVersion, AwesomeVersionException
+from awesomeversion import AwesomeVersion
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -870,27 +870,32 @@ async def _check_entity_count(hass: HomeAssistant, task: CheckTask) -> CheckResu
     )
 
 
-# A version a reader found: (device label or "", version string, extra detail).
-type _FoundVersion = tuple[str, str, str]
+# One device or server a reader saw: (label or "", version or None, extra detail).
+# A None version means the entry is loaded but has not reported one yet.
+type _FoundVersion = tuple[str, str | None, str]
 
 
 def _zwave_js_server_version(hass: HomeAssistant) -> list[_FoundVersion]:
-    """Read the version of the zwave-js-server the zwave_js integration is connected to.
+    """Read the version of every zwave-js-server the zwave_js integration is connected to.
 
     The integration exchanges version info with the server on connect, so this
     is the server actually in use — whether it runs as the add-on, Z-Wave JS UI,
     or a standalone container — not an add-on version, which uses a different
-    numbering.
+    numbering. Only the server version is compared; the driver version is shown
+    for context. Several entries (one per Z-Wave network) are each labelled.
     """
+    entries = hass.config_entries.async_loaded_entries("zwave_js")
     found: list[_FoundVersion] = []
-    for entry in hass.config_entries.async_loaded_entries("zwave_js"):
+    for entry in entries:
+        label = str(entry.title) if len(entries) > 1 else ""
         client = getattr(getattr(entry, "runtime_data", None), "client", None)
         info = getattr(client, "version", None)
         if info is None or not getattr(info, "server_version", None):
+            found.append((label, None, ""))
             continue
         found.append(
             (
-                "",
+                label,
                 str(info.server_version),
                 f"zwave-js {info.driver_version}, schema {info.min_schema_version}-{info.max_schema_version}",
             )
@@ -899,7 +904,7 @@ def _zwave_js_server_version(hass: HomeAssistant) -> list[_FoundVersion]:
 
 
 def _fully_kiosk_app_version(hass: HomeAssistant) -> list[_FoundVersion]:
-    """Read the Fully Kiosk Browser app version from each connected tablet.
+    """Read the Fully Kiosk Browser app version from each tablet.
 
     The coordinator polls the app's getDeviceInfo; `appVersionName` is what the
     tablet reports (e.g. "1.61.4-play"). One entry per tablet.
@@ -907,11 +912,11 @@ def _fully_kiosk_app_version(hass: HomeAssistant) -> list[_FoundVersion]:
     found: list[_FoundVersion] = []
     for entry in hass.config_entries.async_loaded_entries("fully_kiosk"):
         data = getattr(getattr(entry, "runtime_data", None), "data", None)
-        if not isinstance(data, dict) or not data.get("appVersionName"):
-            continue
+        data = data if isinstance(data, dict) else {}
         label = str(data.get("deviceName") or entry.title)
+        version = data.get("appVersionName")
         model = data.get("deviceModel")
-        found.append((label, str(data["appVersionName"]), f"{model}" if model else ""))
+        found.append((label, str(version) if version else None, str(model) if model else ""))
     return found
 
 
@@ -935,6 +940,8 @@ def _version_core(version: str) -> AwesomeVersion | None:
 def _describe_found(name: str, item: _FoundVersion) -> str:
     label, version, extra = item
     where = f"{label}: " if label else ""
+    if version is None:
+        return f"{where}{name} version not reported"
     suffix = f" ({extra})" if extra else ""
     return f"{where}{name} {version}{suffix}"
 
@@ -943,9 +950,11 @@ async def _check_server_version(hass: HomeAssistant, task: CheckTask) -> CheckRe
     """Compare the version of an integration's external server or app against a minimum.
 
     `integration` names the integration; `pattern` holds the minimum version the
-    release requires (e.g. "3.12.0"). The detail always states each running
-    version so the report can quote it. With several devices (tablets), every
-    one must meet the minimum.
+    release requires (e.g. "3.12.0"). Three outcomes, told apart by how the
+    detail starts: "OK:" (passed), "BELOW:" (an update is needed) and
+    "UNVERIFIED:" (could not decide — never a pass, never an assertion that an
+    update is needed). Every loaded entry must report a version that meets the
+    minimum; the detail lists each one.
     """
 
     def result(passed: bool, detail: str) -> CheckResult:
@@ -957,35 +966,33 @@ async def _check_server_version(hass: HomeAssistant, task: CheckTask) -> CheckRe
     if reader is None:
         return result(
             False,
-            f"Cannot read the server version for '{task.integration}' — "
-            f"supported: {', '.join(sorted(_SERVER_VERSION_READERS))}. Unverified.",
+            f"UNVERIFIED: cannot read a server version for '{task.integration}' "
+            f"(supported: {', '.join(sorted(_SERVER_VERSION_READERS))}).",
         )
     name, read = reader
     found = read(hass)
     if not found:
-        return result(
-            False,
-            f"'{task.integration}' is not loaded or not connected; could not read the {name} version. Unverified.",
-        )
+        return result(False, f"UNVERIFIED: '{task.integration}' is not loaded; could not read the {name} version.")
     running = "; ".join(_describe_found(name, item) for item in found)
     required_text = task.pattern.strip().lstrip("vV")
-    if not required_text:
-        return result(True, f"Running {running}; no minimum version given.")
-    try:
-        required = _version_core(required_text)
-        below = []
-        for item in found:
-            have = _version_core(item[1])
-            if required is None or have is None:
-                raise AwesomeVersionException
-            if have < required:
-                below.append(item)
-    except AwesomeVersionException:
-        return result(False, f"Running {running}; could not compare against required {required_text}. Unverified.")
-    if not below:
-        return result(True, f"Running {running}, which meets the required {required_text}.")
-    too_old = "; ".join(_describe_found(name, item) for item in below)
-    return result(False, f"Running {running}. BELOW the required {required_text}: {too_old}.")
+    required = _version_core(required_text) if required_text else None
+    if required is None:
+        return result(False, f"UNVERIFIED: no usable minimum version given (got {required_text!r}). Running {running}.")
+    below: list[_FoundVersion] = []
+    unknown: list[_FoundVersion] = []
+    for item in found:
+        have = _version_core(item[1]) if item[1] else None
+        if have is None:
+            unknown.append(item)
+        elif have < required:
+            below.append(item)
+    if below:
+        too_old = "; ".join(_describe_found(name, item) for item in below)
+        return result(False, f"BELOW: {too_old} — below the required {required_text}. Running {running}.")
+    if unknown:
+        missing = "; ".join(_describe_found(name, item) for item in unknown)
+        return result(False, f"UNVERIFIED: {missing}. Running {running}; required {required_text}.")
+    return result(True, f"OK: running {running}, which meets the required {required_text}.")
 
 
 def format_check_results(results: list[CheckResult]) -> str:

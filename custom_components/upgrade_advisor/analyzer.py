@@ -120,9 +120,11 @@ or use `entity_count` with both `integration` and `domain` set.
    an integration talks to (not HA itself) with a minimum
    Params: `integration` — "zwave_js" (zwave-js-server) or "fully_kiosk" \
    (the Fully Kiosk Browser app on each tablet); `pattern` (the minimum \
-   version the release requires, e.g. "3.12.0")
-   Use for: release notes saying an integration now requires server, \
-   driver or app version X or newer. ALWAYS use this rather than `entity_count` for such a \
+   version the release requires, e.g. "3.12.0" — REQUIRED)
+   Use for: release notes saying an integration now requires zwave-js-server \
+   or Fully Kiosk Browser version X or newer. It compares ONLY those \
+   versions: never use it for a Z-Wave JS driver (`zwave-js`) minimum or a \
+   schema number — omit those checks. ALWAYS use this rather than `entity_count` for such a \
    requirement — an integration being in use says nothing about whether \
    its server is already new enough. Only for integrations in the installed \
    list.
@@ -244,16 +246,33 @@ upgrading". Include an item ONLY if:
 NEVER write a conditional item: if the line would need "if you have/use \
 X", the condition was not verified and the item MUST be omitted.
 
+VERSION CHECK RULE — `server_version` results compare versions; they have \
+no matched lines, so the GROUNDING and MECHANICAL rules do not apply to \
+them. Read the outcome from the start of the detail:
+- "OK:" — a non-finding: zero words, no effect on RISK_LEVEL.
+- "BELOW:" — a breaking change. List it under Breaking Changes and Action \
+  Required, naming each below-minimum device or server with its running \
+  version and the required version exactly as the detail gives them \
+  (e.g. "Update zwave-js-server from 3.11.0 to 3.12.0 or newer"). It counts \
+  toward BREAKING_CHANGES.
+- "UNVERIFIED:" — one Action Required line asking the reader to confirm \
+  the version manually ("Confirm zwave-js-server is 3.12.0 or newer"), \
+  quoting any running versions the detail does give. Never say an update \
+  is needed and never state a version the detail does not contain. It does \
+  not count toward BREAKING_CHANGES.
+
 MECHANICAL RULE — apply this as arithmetic, not judgment. For each check, \
 count its "likely affected" + "unclear" lines. If that count is ZERO, the \
-check is a non-finding regardless of how many lines matched: it MUST NOT \
+check is a non-finding regardless of how many lines matched (except \
+`server_version` checks, see the VERSION CHECK RULE): it MUST NOT \
 appear in any section, MUST NOT generate advice (no "trigger it to \
 verify", no "monitor after upgrading"), MUST NOT raise RISK_LEVEL, and \
 MUST NOT count toward BREAKING_CHANGES. How many entities or automations \
 merely *reference* an integration is dependency, not impact — match volume \
 alone must never raise the risk level. BREAKING_CHANGES counts exactly the \
 checks shown in the Breaking Changes section with a nonzero \
-likely-affected/unclear count, and RISK_LEVEL is Low whenever \
+likely-affected/unclear count, plus "BELOW:" `server_version` checks, \
+and RISK_LEVEL is Low whenever \
 BREAKING_CHANGES is 0.
 
 After the verdict line, include ONLY sections that have real content:
@@ -268,10 +287,8 @@ After the verdict line, include ONLY sections that have real content:
 
 3. **Action Required** — Only if something ACTUALLY needs to be done \
    before upgrading. Must reference a specific "likely affected" line. \
-   Omit if nothing is concretely affected. For a failed `server_version` \
-   check, name both the running and the required version from its detail \
-   (e.g. "Update zwave-js-server from 3.11.0 to 3.12.0+"). A passing \
-   `server_version` check is a non-finding: zero words.
+   Omit if nothing is concretely affected, apart from `server_version` \
+   checks per the VERSION CHECK RULE below.
 
 4. **Risk Assessment** — ONLY if risk is Medium or High. Omit for Low risk.
 
@@ -280,7 +297,8 @@ heading, verdict, and backup lines (before the RISK_LEVEL footer).
 
 End your response with:
 RISK_LEVEL: <Low|Medium|High>
-BREAKING_CHANGES: <number of checks with at least one likely-affected or unclear line>"""
+BREAKING_CHANGES: <number of checks with at least one likely-affected or unclear line, \
+plus "BELOW:" server_version checks>"""
 
 # Post-upgrade: re-run the same checks and describe the delta
 POST_UPGRADE_SUMMARY_PROMPT = """You are a Home Assistant upgrade advisor. The upgrade has \
