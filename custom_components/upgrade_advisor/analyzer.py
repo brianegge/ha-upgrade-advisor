@@ -74,6 +74,18 @@ or use `entity_count` with both `integration` and `domain` set.
    the bug (e.g. `device_class:\\s*$` or `device_class:\\s*(null|none)\\b`). \
    Matching a common keyword is noise; matching the bug shape is signal.
 
+   KEY-NAME TOLERANCE: a regex that misses the key entirely is the WORST \
+   outcome — the check reports "no matches" and the report calls the \
+   installation clean when it is not. You are guessing key names from prose \
+   in release notes, and prose pluralises loosely: a note about "zones and \
+   masks" describes keys that may be spelled `mask:` or `masks:`, `zone:` \
+   or `zones:`, and a note about "detectors" covers `detector:` too. When \
+   you are not certain of the exact spelling, make the regex tolerant of \
+   both — `masks?:`, not `masks:` — and of the singular/plural and \
+   snake_case/camelCase variants you can reasonably expect. A slightly wide \
+   regex is recoverable via `unaffected_shape`; a regex that matches \
+   nothing is a silent false negative.
+
    If you cannot narrow the regex to the bug shape, set `unaffected_shape` \
    to a regex that matches a WELL-FORMED occurrence. Lines that also match \
    `unaffected_shape` will be discarded as benign. For the example above, \
@@ -130,6 +142,52 @@ or use `entity_count` with both `integration` and `domain` set.
    its server is already new enough. Only for integrations in the installed \
    list.
 
+7. `grep_remote_config` — Search an EXTERNAL server's own config file, \
+   fetched live from that server over its API
+   Params: `component` (integration domain, e.g. "frigate"), `pattern` \
+   (regex, same rules as grep_config including KEY-NAME TOLERANCE), \
+   optional `section` (top-level config key), optional `unaffected_shape`
+
+   SECTION SCOPING: if the release note names the part of the config the \
+   change lives in — a top-level key such as `go2rtc`, `genai`, `record`, \
+   `snapshots`, `detectors`, `ffmpeg` or `ui` — you MUST set `section` to \
+   that key. The search is then confined to that block and line numbers \
+   still refer to the real file. Unrelated sections use similar words: a \
+   note about "go2rtc streams that transcode using hardware acceleration" \
+   is about the `go2rtc` section, NOT about `hwaccel_args` under `ffmpeg`, \
+   and a keyword regex cannot tell them apart. Scoping makes a misaimed \
+   pattern return nothing instead of quoting unrelated lines as evidence. \
+   Omit `section` only when the change can genuinely appear anywhere.
+
+   Within the section, still write the pattern against the SHAPE the note \
+   describes, in that section's own syntax: go2rtc stream definitions are \
+   strings like `ffmpeg:CAM#video=h264#hardware=vaapi`, so the \
+   hardware-acceleration marker there is `#hardware=`, not `hwaccel_args`.
+   Use for: breaking changes to the configuration of a server that runs \
+   outside Home Assistant.
+   Available on this installation for: {remote_configs}
+
+## EXTERNAL SERVER RULE
+`grep_config` and `automation_references` search ONLY Home Assistant's own \
+config directory. Many upgrades are for servers that run outside Home \
+Assistant — an add-on, or a separate machine — and keep their own \
+configuration file that Home Assistant never sees.
+
+When a breaking change is about the EXTERNAL server's own configuration \
+(for example Frigate's `config.yml`: its detectors, masks, record or GenAI \
+settings), you MUST use `grep_remote_config` with the right `component`. \
+Never fall back to `grep_config` for it: a keyword grep of automations.yaml, \
+scripts.yaml or a Lovelace dashboard is not evidence about a file on \
+another machine, and reporting such hits is worse than reporting nothing.
+
+If the component is NOT in the `grep_remote_config` list above, its config \
+cannot be read from here — create NO check for that breaking change at \
+all, rather than grepping Home Assistant's files as a substitute.
+
+Home Assistant's own conversation, AI task and LLM entities are unrelated \
+to an external server's built-in AI provider configuration. Never cite one \
+as evidence about the other.
+
 ## Output
 
 JSON array of check objects with these fields:
@@ -139,8 +197,12 @@ JSON array of check objects with these fields:
 - `context`: why this matters (include the PR number or link from release notes if available)
 - `pattern`: regex (for grep_config, automation_references, service_exists); \
   minimum version (for server_version)
-- `unaffected_shape`: optional regex for grep_config — lines matching this are \
-  filtered out as benign
+- `unaffected_shape`: optional regex for grep_config/grep_remote_config — \
+  lines matching this are filtered out as benign
+- `component`: integration domain whose own config to search \
+  (grep_remote_config)
+- `section`: top-level config key to confine the search to \
+  (grep_remote_config)
 - `integration`: integration domain name (for entity_count; entity scope for \
   grep_config/automation_references per the ENTITY SCOPE RULE)
 - `domain`: entity domain (optional narrowing for entity_count and \
@@ -184,20 +246,42 @@ things like "currently working" or "X entities active pre-upgrade".
 ONLY report on checks that were actually performed. Do not mention integrations \
 that were not checked. OMIT any section that would be empty.
 
-GROUNDING RULE for grep_config hits — when a grep_config check reports \
-matches and you include it in the report, you MUST:
+GROUNDING RULE for grep hits — when a grep_config or grep_remote_config \
+check reports matches and you include it in the report, you MUST:
 - Quote up to 3 of the matched lines VERBATIM (file:line: content) from the \
   check detail. These are the concrete evidence.
 - For each quoted line, classify it as one of:
   - **likely affected** — the line shape matches the bug described in the release notes
   - **likely safe** — the line uses the feature but not the bug shape
   - **unclear** — cannot tell without reviewing the surrounding YAML
-- If you cannot point at any line you'd label "likely affected" or \
-  "unclear", the check is a non-finding: omit it entirely per the SILENCE \
-  RULE below. Matches whose every line is "likely safe" are the same as no \
-  matches — do NOT write an INFO line about them, and do NOT pad with vague \
-  warnings like "review these to ensure they are correctly formed" — that \
-  is noise, not advice.
+- A check is reportable ONLY if at least one quoted line is \
+  **likely affected**. If every matched line is "likely safe" or "unclear", \
+  the check is a NON-FINDING: omit it entirely per the SILENCE RULE below. \
+  Do NOT write an INFO line about it, and do NOT pad with vague warnings \
+  like "review these to ensure they are correctly formed" — that is noise, \
+  not advice.
+- "unclear" is NOT a reason to report. An unclear line means the grep \
+  matched a common keyword instead of the bug shape — a flaw in the check, \
+  not a problem in the installation. Never promote an "unclear" line into a \
+  breaking change, and never turn one into an Action Required item such as \
+  "review the surrounding YAML". If the only way to know is to read the \
+  config by hand, you have no finding.
+- WRONG-FILE TEST — before labelling any line "likely affected", confirm \
+  the file it came from is the file the release note is actually about. A \
+  breaking change in an EXTERNAL server's own configuration (Frigate's \
+  config.yml, an add-on's options, another machine's settings file) is \
+  never evidenced by a line in Home Assistant's automations.yaml, \
+  scripts.yaml, configuration.yaml or a Lovelace dashboard. If every quoted \
+  path is a Home Assistant file but the note is about the external server, \
+  the check searched the wrong system: omit it and do not count it.
+
+UNVERIFIED RULE — a check whose detail begins with "UNVERIFIED:" did not \
+reach a verdict: nothing was searched, or a version could not be read. \
+List each under a "Could not verify" heading, one line saying plainly what \
+was not checked and why, so the reader knows to check it by hand. Never \
+describe it as clean or passing, never present it as a breaking change, \
+never count it in BREAKING_CHANGES, and never state a value (a version, a \
+config line) the detail does not contain.
 
 Do NOT invent or paraphrase match content. If the detail says `foo.yaml:42: \
 bar: baz`, quote it as `foo.yaml:42: bar: baz`. Do not summarize it as "a \
@@ -258,23 +342,22 @@ prefixes failed with an error — treat it as UNVERIFIED):
   version and the required version exactly as the detail gives them \
   (e.g. "Update zwave-js-server from 3.11.0 to 3.12.0 or newer"). It counts \
   toward BREAKING_CHANGES.
-- "UNVERIFIED:" — one Action Required line asking the reader to confirm \
-  the version manually ("Confirm zwave-js-server is 3.12.0 or newer"), \
-  quoting any running versions the detail does give. Never say an update \
-  is needed and never state a version the detail does not contain. It does \
-  not count toward BREAKING_CHANGES.
+- "UNVERIFIED:" — per the UNVERIFIED RULE, phrased as a check for the \
+  reader ("Confirm zwave-js-server is 3.12.0 or newer"), quoting any \
+  running versions the detail does give. Never say an update is needed.
 
 MECHANICAL RULE — apply this as arithmetic, not judgment. For each check, \
-count its "likely affected" + "unclear" lines. If that count is ZERO, the \
-check is a non-finding regardless of how many lines matched (except \
-`server_version` checks, see the VERSION CHECK RULE): it MUST NOT \
+count its "likely affected" lines. If that count is ZERO, the check is a \
+non-finding regardless of how many lines matched (except `server_version` \
+checks, see the VERSION CHECK RULE, and "UNVERIFIED:" checks, see the \
+UNVERIFIED RULE): it MUST NOT \
 appear in any section, MUST NOT generate advice (no "trigger it to \
 verify", no "monitor after upgrading"), MUST NOT raise RISK_LEVEL, and \
 MUST NOT count toward BREAKING_CHANGES. How many entities or automations \
 merely *reference* an integration is dependency, not impact — match volume \
 alone must never raise the risk level. BREAKING_CHANGES counts exactly the \
 checks shown in the Breaking Changes section with a nonzero \
-likely-affected/unclear count, plus "BELOW:" `server_version` checks, \
+likely-affected count, plus "BELOW:" `server_version` checks, \
 and RISK_LEVEL is Low whenever \
 BREAKING_CHANGES is 0.
 
@@ -284,7 +367,7 @@ After the verdict line, include ONLY sections that have real content:
    informational line each. Include the PR or release note reference from \
    the check context.
 
-2. **Breaking Changes** — ONLY failed or unclear checks, with quoted lines \
+2. **Breaking Changes** — ONLY checks with a likely-affected line, with quoted lines \
    + classifications per the grounding rule above. If all passed, omit this \
    section entirely (the verdict line already says so).
 
@@ -300,7 +383,7 @@ heading, verdict, and backup lines (before the RISK_LEVEL footer).
 
 End your response with:
 RISK_LEVEL: <Low|Medium|High>
-BREAKING_CHANGES: <number of checks with at least one likely-affected or unclear line, \
+BREAKING_CHANGES: <number of checks with at least one likely-affected line, \
 plus "BELOW:" server_version checks>"""
 
 # Post-upgrade: re-run the same checks and describe the delta
@@ -315,12 +398,13 @@ and describe what changed.
 {check_pairs}
 
 ## Instructions
-VERSION CHECKS — checks tagged [server_version] have details starting with "OK:", "BELOW:" or \
-"UNVERIFIED:". UNVERIFIED means the version could not be read (e.g. the \
-integration has not reconnected yet or a tablet is offline), NOT that it \
-failed: an OK → UNVERIFIED pair is not a regression — mention it once as \
-"could not re-read the version" and do not count it in REGRESSIONS. \
-OK → BELOW is a regression.
+UNVERIFIED CHECKS — a detail starting with "UNVERIFIED:" means the check \
+could not run (a version could not be read because the integration has not \
+reconnected yet or a tablet is offline, or an external server's config \
+could not be fetched), NOT that it failed. A pass → UNVERIFIED pair is not \
+a regression: mention it once as "could not re-check" and do not count it \
+in REGRESSIONS. For [server_version] checks, "OK:" → "BELOW:" is a \
+regression.
 
 Classify each check pair:
 - OK — passed before, still passes now. Do not list individually; count them.
@@ -500,6 +584,7 @@ def build_planning_prompt(
         integrations=context.get("integrations", "No integrations found."),
         devices=context.get("devices", "No devices found."),
         hacs_components=hacs_components,
+        remote_configs=context.get("remote_configs", "none"),
     )
 
 
@@ -563,6 +648,39 @@ def add_release_link(report: str, release_url: str) -> str:
     if _HEADING_RE.search(report):
         return _HEADING_RE.sub(rf"## [\1]({release_url})", report, count=1)
     return f"{report.rstrip()}\n\n[Full release notes]({release_url})"
+
+
+# A `path:line:` citation — the path must contain a dot or slash so that
+# timestamps (13:13:) and bare numbers are not mistaken for file references.
+_CITATION_RE = re.compile(r"(?<![\w:])([A-Za-z0-9_\-./]*[./][A-Za-z0-9_\-./]*):(\d+):")
+
+
+def verify_report_citations(report: str, check_results: str) -> tuple[str, list[str]]:
+    """Flag file:line citations that no check actually produced.
+
+    The summary prompt forbids inventing match content, but a prompt cannot
+    enforce it: the same checks summarised twice produced one report quoting
+    the real matched lines and one quoting four `hwaccel_args:` lines that
+    appeared in no check result. Every citation is checked against the
+    results the summariser was given, and anything unsupported is marked in
+    place so a fabricated line can never read as evidence.
+
+    Returns (annotated_report, unsupported_citations).
+    """
+    if not report or not check_results:
+        return report, []
+
+    supported = {f"{m.group(1)}:{m.group(2)}" for m in _CITATION_RE.finditer(check_results)}
+    unsupported: list[str] = []
+
+    def _mark(match: re.Match[str]) -> str:
+        key = f"{match.group(1)}:{match.group(2)}"
+        if key in supported:
+            return match.group(0)
+        unsupported.append(key)
+        return f"{match.group(0)} [UNVERIFIED — no check produced this line]"
+
+    return _CITATION_RE.sub(_mark, report), unsupported
 
 
 def parse_response(response_text: str) -> tuple[str, int]:

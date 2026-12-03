@@ -1054,7 +1054,10 @@ def test_is_unverified() -> None:
     assert is_unverified(r("server_version", False, "Check failed with an error"))
     assert not is_unverified(r("server_version", False, "BELOW: x"))
     assert not is_unverified(r("server_version", True, "OK: x"))
-    assert not is_unverified(r("grep_config", False, "UNVERIFIED: x"))
+    assert is_unverified(r("grep_remote_config", False, "UNVERIFIED: could not reach frigate"))
+    assert is_unverified(r("grep_remote_config", False, "Check failed with an error"))
+    assert not is_unverified(r("grep_remote_config", False, "Found 'x' in 1 bug-shaped location(s)"))
+    assert not is_unverified(r("grep_config", False, "Found 'x' in 2 bug-shaped location(s)"))
 
 
 def test_format_check_results_shows_check_type() -> None:
@@ -1070,3 +1073,146 @@ async def test_server_version_fully_kiosk_stale_data(hass: HomeAssistant) -> Non
     result = await _run_server_version(hass, [tablet], integration="fully_kiosk", pattern="1.60")
     assert result.passed is True
     assert "Kitchen: Fully Kiosk Browser 1.61.4-play (SM-T290, last seen; tablet not responding)" in result.detail
+
+
+# --- grep_remote_config -------------------------------------------------------
+
+_FRIGATE_CONFIG = """mqtt:
+  host: 192.168.1.2
+  password: hunter2
+ffmpeg:
+  hwaccel_args: preset-vaapi
+# a comment at column 0 inside go2rtc
+go2rtc:
+  streams:
+    garage:
+      - ffmpeg:garage#video=h264#hardware=vaapi
+  # indented comment
+record:
+  enabled: true
+"""
+
+
+def test_mask_to_section_keeps_line_numbers() -> None:
+    """Only the named block survives, at its original line numbers; column-0 comments do not end it."""
+    from custom_components.upgrade_advisor.checker import _mask_to_section
+
+    masked, found = _mask_to_section(_FRIGATE_CONFIG, "ffmpeg")
+    assert found
+    lines = masked.split("\n")
+    assert lines[3] == "ffmpeg:"
+    assert lines[4] == "  hwaccel_args: preset-vaapi"
+    assert not any(lines[i] for i in (0, 1, 2, 6, 7, 9, 12))
+
+    masked, found = _mask_to_section(_FRIGATE_CONFIG, "go2rtc")
+    assert "hardware=vaapi" in masked.split("\n")[9]
+    assert "record" not in masked
+
+    assert _mask_to_section(_FRIGATE_CONFIG, "genai") == ("", False)
+
+
+async def _run_remote(hass: HomeAssistant, fetch_result=None, fetch_error=None, entries=("frigate",), **kw):
+    from custom_components.upgrade_advisor import checker
+
+    async def fake_fetch(_hass, _entry):
+        if fetch_error is not None:
+            raise fetch_error
+        return "frigate/config.yml", fetch_result
+
+    task = CheckTask(check="grep_remote_config", title="Frigate config", component="frigate", **kw)
+    with (
+        patch.dict(checker._REMOTE_CONFIG_FETCHERS, {"frigate": fake_fetch}),
+        patch.object(hass.config_entries, "async_entries", return_value=[MagicMock() for _ in entries]),
+    ):
+        return await checker._check_grep_remote_config(hass, task)
+
+
+async def test_remote_config_section_scopes_the_search(hass: HomeAssistant) -> None:
+    """hardware= in go2rtc is found; the same word under ffmpeg is out of scope."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern=r"hardware|hwaccel", section="go2rtc")
+    assert result.passed is False
+    assert "frigate/config.yml:10:" in result.detail
+    assert "within the `go2rtc:` section" in result.detail
+    assert "hwaccel_args" not in result.detail
+
+
+async def test_remote_config_missing_section_is_clean(hass: HomeAssistant) -> None:
+    """A section the config does not have means nothing to check."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="provider", section="genai")
+    assert result.passed is True
+    assert "has no `genai:` section" in result.detail
+
+
+async def test_remote_config_redacts_credentials(hass: HomeAssistant) -> None:
+    """Matched lines go through the same redaction as local greps."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="host|password", section="mqtt")
+    assert "frigate/config.yml:3: password" in result.detail
+    assert "hunter2" not in result.detail
+
+
+async def test_remote_config_fetch_failure_is_unverified(hass: HomeAssistant) -> None:
+    """An unreachable server is never reported as clean."""
+    from custom_components.upgrade_advisor.checker import RemoteConfigError
+
+    result = await _run_remote(hass, fetch_error=RemoteConfigError("login returned HTTP 401"), pattern="genai")
+    assert result.passed is False
+    assert result.detail == "UNVERIFIED: could not read the frigate config — login returned HTTP 401"
+    assert is_unverified(result)
+
+
+async def test_remote_config_unsupported_component_is_unverified(hass: HomeAssistant) -> None:
+    """A component with no reader says its config was not searched."""
+    from custom_components.upgrade_advisor import checker
+
+    task = CheckTask(check="grep_remote_config", title="ZM", component="zoneminder", pattern="x1")
+    result = await checker._check_grep_remote_config(hass, task)
+    assert result.detail.startswith("UNVERIFIED: zoneminder keeps its configuration outside")
+
+
+async def test_remote_config_rejects_unsafe_pattern(hass: HomeAssistant) -> None:
+    """The remote search uses the same pattern validation as grep_config."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="(a+)+b")
+    assert result.detail.startswith("UNVERIFIED: unsafe search pattern rejected")
+
+
+async def test_remote_config_not_configured(hass: HomeAssistant) -> None:
+    """No Frigate entry means nothing to check."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, entries=(), pattern="genai")
+    assert result.passed is True
+    assert "not configured" in result.detail
+
+
+async def test_fetch_frigate_config_unwraps_json_string(hass: HomeAssistant, aioclient_mock) -> None:
+    """/api/config/raw returns a JSON-encoded string; it is unwrapped to YAML text."""
+    import json as _json
+
+    from custom_components.upgrade_advisor.checker import _fetch_frigate_config
+
+    aioclient_mock.post("http://frigate.local:8971/api/login", status=200)
+    aioclient_mock.get("http://frigate.local:8971/api/config/raw", text=_json.dumps("mqtt:\n  host: x\n"))
+    entry = MagicMock()
+    entry.data = {"url": "http://frigate.local:8971/", "username": "admin", "password": "pw"}
+    label, text = await _fetch_frigate_config(hass, entry)
+    assert label == "frigate/config.yml"
+    assert text == "mqtt:\n  host: x\n"
+
+
+async def test_fetch_frigate_config_needs_admin(hass: HomeAssistant, aioclient_mock) -> None:
+    """A 403 explains that the admin role is needed."""
+    from custom_components.upgrade_advisor.checker import RemoteConfigError, _fetch_frigate_config
+
+    aioclient_mock.get("http://frigate.local:5000/api/config/raw", status=403)
+    entry = MagicMock()
+    entry.data = {"url": "http://frigate.local:5000"}
+    with pytest.raises(RemoteConfigError, match="admin role"):
+        await _fetch_frigate_config(hass, entry)
+
+
+async def test_remote_config_components_lists_configured_only(hass: HomeAssistant) -> None:
+    """Only supported components that have a config entry are offered to the planner."""
+    from custom_components.upgrade_advisor.checker import async_remote_config_components
+
+    with patch.object(hass.config_entries, "async_entries", return_value=[]):
+        assert async_remote_config_components(hass) == []
+    with patch.object(hass.config_entries, "async_entries", return_value=[MagicMock()]):
+        assert async_remote_config_components(hass) == ["frigate"]

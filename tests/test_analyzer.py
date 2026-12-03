@@ -196,7 +196,7 @@ def test_summary_prompt_mechanical_rule() -> None:
     assert "must never raise the risk level" in prompt
     # Risk and breaking count are derived, not vibes
     assert "RISK_LEVEL is Low whenever" in prompt
-    assert "at least one likely-affected or unclear line" in prompt
+    assert "at least one likely-affected line" in prompt
 
 
 def test_summary_prompt_requires_component_heading() -> None:
@@ -385,7 +385,7 @@ def test_summary_prompt_version_check_rule() -> None:
 
     assert "VERSION CHECK RULE" in SUMMARY_PROMPT
     assert '"BELOW:" — a breaking change' in SUMMARY_PROMPT
-    assert "never state a version the detail does not contain" in SUMMARY_PROMPT
+    assert "never state a value (a version, a config line) the detail does not contain" in SUMMARY_PROMPT
     assert 'plus "BELOW:" server_version checks>' in SUMMARY_PROMPT
 
 
@@ -395,4 +395,38 @@ def test_post_upgrade_pairs_show_check_type_and_version_rule() -> None:
 
     pairs = format_check_pairs([("ZW", "breaking", "OK: a", "UNVERIFIED: b", True, False, "server_version")])
     assert "**ZW** [server_version] [breaking]" in pairs
-    assert "an OK → UNVERIFIED pair is not a regression" in POST_UPGRADE_SUMMARY_PROMPT
+    assert "A pass → UNVERIFIED pair is not a regression" in POST_UPGRADE_SUMMARY_PROMPT
+
+
+def test_verify_report_citations_marks_invented_lines() -> None:
+    """A file:line the checks never produced is flagged in place; real ones and timestamps are left alone."""
+    from custom_components.upgrade_advisor.analyzer import verify_report_citations
+
+    results = "Found 'x' in 1 location(s):\n  - frigate/config.yml:42: hardware=vaapi"
+    report = (
+        "Backup at 13:13:05.\n"
+        "- `frigate/config.yml:42: hardware=vaapi` — likely affected\n"
+        "- `automations.yaml:7: hwaccel_args: preset-vaapi` — likely affected"
+    )
+    annotated, unsupported = verify_report_citations(report, results)
+    assert unsupported == ["automations.yaml:7"]
+    assert "automations.yaml:7: [UNVERIFIED — no check produced this line]" in annotated
+    assert "frigate/config.yml:42: hardware" in annotated
+    assert "13:13:05" in annotated
+
+
+def test_planning_prompt_lists_remote_configs() -> None:
+    """The planner is told which external configs can be read here."""
+    from custom_components.upgrade_advisor.analyzer import build_planning_prompt
+
+    prompt = build_planning_prompt(
+        upgrade_type="Integration",
+        component_name="Frigate",
+        current_version="5.8.0",
+        target_version="5.9.0",
+        release_notes="notes",
+        context={"remote_configs": "frigate"},
+    )
+    assert "Available on this installation for: frigate" in prompt
+    assert "EXTERNAL SERVER RULE" in prompt
+    assert "KEY-NAME TOLERANCE" in prompt

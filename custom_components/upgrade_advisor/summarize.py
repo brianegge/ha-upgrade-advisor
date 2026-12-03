@@ -10,6 +10,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .checker import async_remote_config_components
+
 
 @dataclass
 class DeviceModel:
@@ -18,6 +20,22 @@ class DeviceModel:
     model: str
     count: int = 0
     entity_domains: Counter[str] = field(default_factory=Counter)
+
+
+def _device_entries(device_reg: dr.DeviceRegistry) -> list[dr.DeviceEntry]:
+    """Every device entry, without the mapping access HA is removing.
+
+    In current HA, DeviceRegistry.devices is a _DeprecatedDeviceRegistryItemsView:
+    iterating it yields DeviceEntry values, while every mapping method
+    (.values(), .get(), subscription) is reported via report_usage and stops
+    working in HA 2027.9.0. Older releases (hacs.json allows 2024.7) expose a
+    plain mapping, where iterating yields device ids instead — fall back to
+    .values() there.
+    """
+    entries = list(device_reg.devices)
+    if entries and isinstance(entries[0], str):
+        return list(device_reg.devices.values())
+    return entries
 
 
 def async_summarize_devices(hass: HomeAssistant) -> str:
@@ -29,8 +47,8 @@ def async_summarize_devices(hass: HomeAssistant) -> str:
     device_reg = dr.async_get(hass)
     entity_reg = er.async_get(hass)
 
-    # Map device_id → device entry
-    devices = {d.id: d for d in device_reg.devices.values()}
+    # Map device_id → device entry.
+    devices = {d.id: d for d in _device_entries(device_reg)}
 
     # Group entities by device, then by integration+model
     integration_models: dict[str, dict[str, DeviceModel]] = defaultdict(dict)
@@ -186,6 +204,10 @@ def build_installation_context(hass: HomeAssistant, include_automations: bool, i
     context: dict[str, Any] = {
         "integrations": async_get_integration_list(hass),
         "devices": async_summarize_devices(hass),
+        # External servers whose own config grep_remote_config can fetch here.
+        # Anything not listed must not get a config check at all — see the
+        # EXTERNAL SERVER RULE in the planning prompt.
+        "remote_configs": ", ".join(remote) if (remote := async_remote_config_components(hass)) else "none",
     }
 
     if include_automations:
