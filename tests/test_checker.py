@@ -14,6 +14,7 @@ from custom_components.upgrade_advisor.checker import (
     _check_entity_available,
     _check_entity_count,
     _check_grep_config,
+    _check_server_version,
     _check_unavailable_entities,
     _count_diagnostic_unavailable,
     _get_entity_ids_for_integration,
@@ -850,3 +851,54 @@ async def test_check_unavailable_entities_global(hass: HomeAssistant) -> None:
     # Global check should exclude diagnostic entities
     assert "sensor.temp" in result.detail
     assert "sensor.diag" not in result.detail
+
+
+def _zwave_entry(server_version: str | None):
+    """A loaded zwave_js config entry whose client reports `server_version`."""
+    entry = MagicMock()
+    if server_version is None:
+        entry.runtime_data.client.version = None
+    else:
+        info = entry.runtime_data.client.version
+        info.server_version = server_version
+        info.driver_version = "15.32.4"
+        info.min_schema_version = 0
+        info.max_schema_version = 52
+    return entry
+
+
+async def _run_server_version(hass: HomeAssistant, entries: list, **task_kwargs) -> CheckResult:
+    task = CheckTask(check="server_version", title="zwave-js-server 3.12.0+", **task_kwargs)
+    with patch.object(hass.config_entries, "async_loaded_entries", return_value=entries):
+        return await _check_server_version(hass, task)
+
+
+async def test_server_version_meets_minimum(hass: HomeAssistant) -> None:
+    """A new enough server passes and the detail names the running version."""
+    result = await _run_server_version(hass, [_zwave_entry("3.12.0")], integration="zwave_js", pattern="3.12.0")
+    assert result.passed is True
+    assert "Running zwave-js-server 3.12.0" in result.detail
+    assert "schema 0-52" in result.detail
+    assert "meets the required 3.12.0" in result.detail
+
+
+async def test_server_version_below_minimum(hass: HomeAssistant) -> None:
+    """An old server fails, compared as versions not strings (3.9 < 3.12)."""
+    result = await _run_server_version(hass, [_zwave_entry("3.9.1")], integration="zwave_js", pattern="v3.12.0")
+    assert result.passed is False
+    assert "Running zwave-js-server 3.9.1" in result.detail
+    assert "is BELOW the required 3.12.0" in result.detail
+
+
+async def test_server_version_not_connected(hass: HomeAssistant) -> None:
+    """No loaded entry with version info is unverified, not a pass."""
+    result = await _run_server_version(hass, [_zwave_entry(None)], integration="zwave_js", pattern="3.12.0")
+    assert result.passed is False
+    assert "Unverified" in result.detail
+
+
+async def test_server_version_unsupported_integration(hass: HomeAssistant) -> None:
+    """An integration without a reader is reported as unverified."""
+    result = await _run_server_version(hass, [], integration="matter", pattern="1.0")
+    assert result.passed is False
+    assert "Cannot read the server version for 'matter'" in result.detail

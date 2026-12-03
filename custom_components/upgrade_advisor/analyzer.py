@@ -116,6 +116,16 @@ or use `entity_count` with both `integration` and `domain` set.
    Params: `pattern` (e.g. "light.turn_on")
    Use for: verifying services that may be renamed or removed
 
+6. `server_version` — Compare the version of an integration's EXTERNAL \
+   server (one the integration connects to, not HA itself) with a minimum
+   Params: `integration` (currently only "zwave_js", i.e. zwave-js-server), \
+   `pattern` (the minimum version the release requires, e.g. "3.12.0")
+   Use for: release notes saying an integration now requires server/driver \
+   version X or newer. ALWAYS use this rather than `entity_count` for such a \
+   requirement — an integration being in use says nothing about whether \
+   its server is already new enough. Only for integrations in the installed \
+   list.
+
 ## Output
 
 JSON array of check objects with these fields:
@@ -123,7 +133,8 @@ JSON array of check objects with these fields:
 - `title`: short description
 - `severity`: "breaking", "warning", or "post_upgrade"
 - `context`: why this matters (include the PR number or link from release notes if available)
-- `pattern`: regex (for grep_config, automation_references, service_exists)
+- `pattern`: regex (for grep_config, automation_references, service_exists); \
+  minimum version (for server_version)
 - `unaffected_shape`: optional regex for grep_config — lines matching this are \
   filtered out as benign
 - `integration`: integration domain name (for entity_count; entity scope for \
@@ -256,7 +267,10 @@ After the verdict line, include ONLY sections that have real content:
 
 3. **Action Required** — Only if something ACTUALLY needs to be done \
    before upgrading. Must reference a specific "likely affected" line. \
-   Omit if nothing is concretely affected.
+   Omit if nothing is concretely affected. For a failed `server_version` \
+   check, name both the running and the required version from its detail \
+   (e.g. "Update zwave-js-server from 3.11.0 to 3.12.0+"). A passing \
+   `server_version` check is a non-finding: zero words.
 
 4. **Risk Assessment** — ONLY if risk is Medium or High. Omit for Low risk.
 
@@ -362,7 +376,10 @@ any empty section):
 1. **Breaking Changes** — changes that WILL affect this installation. Only list \
 changes for integrations/platforms that appear in the installed integrations or \
 devices lists above. Omit all others completely.
-2. **Prerequisites** — things that must be done BEFORE upgrading
+2. **Prerequisites** — things that must be done BEFORE upgrading. No \
+installed versions are known in this mode, so phrase a minimum-version \
+requirement as a check ("Confirm zwave-js-server is 3.12.0 or newer"), never \
+as an assertion that an update is needed.
 3. **Deprecations** — things that still work but should be migrated, only for \
 installed integrations
 4. **New Features** — relevant new capabilities for installed integrations \

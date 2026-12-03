@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import regex
+from awesomeversion import AwesomeVersion, AwesomeVersionException
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -146,6 +147,7 @@ async def _run_single_check(hass: HomeAssistant, task: CheckTask) -> CheckResult
         "backup_recent": _check_backup_recent,
         "service_exists": _check_service_exists,
         "entity_count": _check_entity_count,
+        "server_version": _check_server_version,
     }
 
     handler = dispatch.get(task.check)
@@ -864,6 +866,97 @@ async def _check_entity_count(hass: HomeAssistant, task: CheckTask) -> CheckResu
         title=task.title,
         passed=True,
         detail=f"{detail}\n\n{task.if_found if count > 0 else task.if_not_found}",
+        severity=task.severity,
+    )
+
+
+def _zwave_js_server_version(hass: HomeAssistant) -> tuple[str, str] | None:
+    """Read the version of the zwave-js-server the zwave_js integration is connected to.
+
+    The integration exchanges version info with the server on connect, so this
+    is the server actually in use — whether it runs as the add-on, Z-Wave JS UI,
+    or a standalone container — not an add-on version, which uses a different
+    numbering.
+    """
+    for entry in hass.config_entries.async_loaded_entries("zwave_js"):
+        client = getattr(getattr(entry, "runtime_data", None), "client", None)
+        info = getattr(client, "version", None)
+        if info is None or not getattr(info, "server_version", None):
+            continue
+        return (
+            str(info.server_version),
+            f"zwave-js {info.driver_version}, schema {info.min_schema_version}-{info.max_schema_version}",
+        )
+    return None
+
+
+# Integrations whose external server version can be read from the running
+# integration. Each reader returns (server_version, extra_detail) or None.
+_SERVER_VERSION_READERS = {
+    "zwave_js": ("zwave-js-server", _zwave_js_server_version),
+}
+
+
+async def _check_server_version(hass: HomeAssistant, task: CheckTask) -> CheckResult:
+    """Compare the version of an integration's external server against a minimum.
+
+    `integration` names the integration; `pattern` holds the minimum version the
+    release requires (e.g. "3.12.0"). The detail always states the running
+    version so the report can quote it.
+    """
+    reader = _SERVER_VERSION_READERS.get(task.integration)
+    if reader is None:
+        return CheckResult(
+            check_id="server_version",
+            title=task.title,
+            passed=False,
+            detail=(
+                f"Cannot read the server version for '{task.integration}' — "
+                f"supported: {', '.join(sorted(_SERVER_VERSION_READERS))}. Unverified."
+            ),
+            severity=task.severity,
+        )
+    server_name, read = reader
+    found = read(hass)
+    if found is None:
+        return CheckResult(
+            check_id="server_version",
+            title=task.title,
+            passed=False,
+            detail=(
+                f"'{task.integration}' is not loaded or not connected; "
+                f"could not read the {server_name} version. Unverified."
+            ),
+            severity=task.severity,
+        )
+    running, extra = found
+    required = task.pattern.strip().lstrip("v")
+    if not required:
+        return CheckResult(
+            check_id="server_version",
+            title=task.title,
+            passed=True,
+            detail=f"Running {server_name} {running} ({extra}); no minimum version given.",
+            severity=task.severity,
+        )
+    try:
+        ok = AwesomeVersion(running) >= AwesomeVersion(required)
+    except AwesomeVersionException:
+        return CheckResult(
+            check_id="server_version",
+            title=task.title,
+            passed=False,
+            detail=(
+                f"Running {server_name} {running} ({extra}); could not compare against required {required}. Unverified."
+            ),
+            severity=task.severity,
+        )
+    verdict = "meets" if ok else "is BELOW"
+    return CheckResult(
+        check_id="server_version",
+        title=task.title,
+        passed=ok,
+        detail=f"Running {server_name} {running} ({extra}), which {verdict} the required {required}.",
         severity=task.severity,
     )
 
