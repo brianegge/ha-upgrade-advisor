@@ -281,7 +281,9 @@ List each under a "Could not verify" heading, one line saying plainly what \
 was not checked and why, so the reader knows to check it by hand. Never \
 describe it as clean or passing, never present it as a breaking change, \
 never count it in BREAKING_CHANGES, and never state a value (a version, a \
-config line) the detail does not contain.
+config line) the detail does not contain. A check whose detail has a \
+"NOT SEARCHED —" line was only partly run: evaluate its matches as usual, \
+AND list every server named on that line under "Could not verify".
 
 Do NOT invent or paraphrase match content. If the detail says `foo.yaml:42: \
 bar: baz`, quote it as `foo.yaml:42: bar: baz`. Do not summarize it as "a \
@@ -311,8 +313,8 @@ before any section. Four cases:
   upgrading, (4) the RISK_LEVEL and BREAKING_CHANGES footer lines. \
   Nothing else — do not add sections restating that each check found \
   nothing.
-- Nothing needs fixing, but one or more checks are "UNVERIFIED:" (see the \
-  UNVERIFIED RULE): "**No problems found, but N check(s) could not be \
+- Nothing needs fixing, but one or more checks are "UNVERIFIED:" or have \
+  a "NOT SEARCHED —" line (see the UNVERIFIED RULE): "**No problems found, but N check(s) could not be \
   verified — confirm them before upgrading.**" Then the backup line, the \
   Could not verify section, What's New For You if it has content, and the \
   footer. This case takes precedence over the two "safe to upgrade" cases: \
@@ -385,8 +387,9 @@ After the verdict line, include ONLY sections that have real content:
 
 4. **Risk Assessment** — ONLY if risk is Medium or High. Omit for Low risk.
 
-5. **Could not verify** — every "UNVERIFIED:" check, per the UNVERIFIED \
-   RULE. Never omit it when such a check exists.
+5. **Could not verify** — every "UNVERIFIED:" check and every server on a \
+   "NOT SEARCHED —" line, per the UNVERIFIED RULE. Never omit it when such \
+   a check exists.
 
 Keep it short and factual. A no-impact upgrade report is exactly the \
 heading, verdict, and backup lines (before the RISK_LEVEL footer).

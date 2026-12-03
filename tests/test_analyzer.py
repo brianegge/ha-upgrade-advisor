@@ -449,4 +449,5 @@ def test_summary_prompt_unverified_and_below_are_never_hidden() -> None:
 
     assert "an unverified check must never be hidden behind a safe verdict" in SUMMARY_PROMPT
     assert "5. **Could not verify**" in SUMMARY_PROMPT
+    assert 'AND list every server named on that line under "Could not verify"' in SUMMARY_PROMPT
     assert "`server_version` checks (per the VERSION CHECK RULE above)" in SUMMARY_PROMPT

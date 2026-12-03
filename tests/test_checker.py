@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -860,7 +861,8 @@ def _entry(title: str, unique_id: str | None = None, state: ConfigEntryState = C
     """A mock enabled config entry in `state`."""
     entry = MagicMock()
     entry.title = title
-    entry.entry_id = f"id_{title}_{unique_id}"
+    # Like a real (ULID) entry id: no spaces, distinct per entry.
+    entry.entry_id = hashlib.sha1(f"{title}/{unique_id}".encode()).hexdigest().upper()
     entry.unique_id = unique_id
     entry.disabled_by = None
     entry.state = state
@@ -1360,8 +1362,10 @@ async def test_remote_config_searches_every_server(hass: HomeAssistant) -> None:
     ):
         result = await checker._check_grep_remote_config(hass, task)
     assert result.passed is False
-    assert "frigate/House_NVR/config.yml:2: provider: ollama" in result.detail
-    assert "frigate/Garage_NVR/config.yml (3 lines)" in result.detail
+    house = f"frigate/House_NVR-{_entry('House NVR').entry_id[:8]}/config.yml"
+    garage = f"frigate/Garage_NVR-{_entry('Garage NVR').entry_id[:8]}/config.yml"
+    assert f"{house}:2: provider: ollama" in result.detail
+    assert f"{garage} (3 lines)" in result.detail
 
 
 async def test_remote_config_unreadable_server_is_not_clean(hass: HomeAssistant) -> None:
@@ -1379,7 +1383,60 @@ async def test_remote_config_unreadable_server_is_not_clean(hass: HomeAssistant)
         patch.object(hass.config_entries, "async_entries", return_value=[_entry("Garage NVR"), _entry("House NVR")]),
     ):
         result = await checker._check_grep_remote_config(hass, task)
+    garage = f"frigate/Garage_NVR-{_entry('Garage NVR').entry_id[:8]}/config.yml"
     assert result.detail == (
         "UNVERIFIED: House NVR: could not read the config — login returned HTTP 401. "
-        "Searched clean: frigate/Garage_NVR/config.yml (3 lines)."
+        f"Searched clean: {garage} (3 lines)."
     )
+
+
+def _fetch_by_title(configs: dict):
+    async def fake_fetch(_hass, entry):
+        if isinstance(configs[entry.title], Exception):
+            raise configs[entry.title]
+        return "frigate/config.yml", configs[entry.title]
+
+    return fake_fetch
+
+
+async def _run_servers(hass: HomeAssistant, configs: dict, pattern: str = "provider") -> CheckResult:
+    from custom_components.upgrade_advisor import checker
+
+    task = CheckTask(check="grep_remote_config", title="GenAI", component="frigate", pattern=pattern)
+    with (
+        patch.dict(checker._REMOTE_CONFIG_FETCHERS, {"frigate": _fetch_by_title(configs)}),
+        patch.object(hass.config_entries, "async_entries", return_value=[_entry(t) for t in configs]),
+    ):
+        return await checker._check_grep_remote_config(hass, task)
+
+
+async def test_remote_config_labels_stay_distinct(hass: HomeAssistant) -> None:
+    """Titles that slug alike still give each server its own citation path."""
+    result = await _run_servers(hass, {"House NVR": "provider: a\n", "House_NVR": "provider: b\n"})
+    one = f"frigate/House_NVR-{_entry('House NVR').entry_id[:8]}/config.yml:1: provider: a"
+    two = f"frigate/House_NVR-{_entry('House_NVR').entry_id[:8]}/config.yml:1: provider: b"
+    assert one in result.detail
+    assert two in result.detail
+
+
+async def test_remote_config_each_server_has_its_own_budget(hass: HomeAssistant) -> None:
+    """A server with many hits neither uses up nor crowds out a later server's evidence."""
+    from custom_components.upgrade_advisor.checker import _MAX_MATCHES
+
+    busy = "provider: x\n" * (_MAX_MATCHES + 5)
+    result = await _run_servers(hass, {"Busy": busy, "Quiet": "a: 1\nprovider: y\n"})
+    quiet = f"frigate/Quiet-{_entry('Quiet').entry_id[:8]}/config.yml:2: provider: y"
+    assert quiet in result.detail
+    assert f"Found 'provider' in {_MAX_MATCHES + 1} bug-shaped location(s)" in result.detail
+    assert "... and 45 more in frigate/Busy-" in result.detail
+
+
+async def test_remote_config_matches_and_unreadable_keep_both(hass: HomeAssistant) -> None:
+    """Matches on one server and a read failure on another: evidence plus a NOT SEARCHED line."""
+    from custom_components.upgrade_advisor.checker import RemoteConfigError
+
+    result = await _run_servers(hass, {"Garage": "provider: x\n", "House": RemoteConfigError("HTTP 401")})
+    assert result.passed is False
+    assert "provider: x" in result.detail
+    assert "\nNOT SEARCHED — House: could not read the config — HTTP 401." in result.detail
+    assert not is_unverified(result)

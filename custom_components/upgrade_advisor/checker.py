@@ -770,7 +770,9 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
     searched: list[str] = []
     no_section: list[str] = []
     unreadable: list[str] = []
-    matches: list[str] = []
+    # Matches per server, each with its own budget, so one server's hits can
+    # neither use up another's search nor crowd it out of the evidence.
+    per_server: list[tuple[str, list[str]]] = []
     disqualified = 0
     for entry in entries:
         name = str(entry.title)
@@ -784,8 +786,11 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
             continue
         if len(entries) > 1:
             # Keep the label a path (citations need one) but name the server.
+            # The entry id keeps it unique when titles collide or slug alike
+            # ("House NVR" and "House_NVR").
             head, _, tail = label.rpartition("/")
-            label = f"{head}/{re.sub(r'[^A-Za-z0-9_-]+', '_', name)}/{tail}"
+            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
+            label = f"{head}/{slug}-{entry.entry_id[:8]}/{tail}"
         if task.section:
             content, found = _mask_to_section(content, task.section)
             if not found:
@@ -793,12 +798,13 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
                 continue
         try:
             found_matches, found_disqualified, _ = await hass.async_add_executor_job(
-                _grep_text, content, label, compiled, disqualifier, None, _MAX_MATCHES - len(matches)
+                _grep_text, content, label, compiled, disqualifier, None, _MAX_MATCHES
             )
         except TimeoutError:
             unreadable.append(f"{name}: search pattern timed out")
             continue
-        matches.extend(found_matches)
+        if found_matches:
+            per_server.append((label, found_matches))
         disqualified += found_disqualified
         searched.append(f"{label} ({content.count(chr(10)) + 1} lines)")
 
@@ -809,18 +815,26 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
         notes += f" No `{task.section}:` section in: {', '.join(no_section)}."
     if disqualified:
         notes += f" {disqualified} well-formed occurrence(s) filtered out by unaffected_shape."
-    not_searched = f"\nNOT searched — {'; '.join(unreadable)}." if unreadable else ""
+    # Servers that could not be read alongside servers with matches: the
+    # summary's UNVERIFIED RULE reads this marker, so they are listed under
+    # "Could not verify" while the matches are still evaluated.
+    not_searched = f"\nNOT SEARCHED — {'; '.join(unreadable)}." if unreadable else ""
 
-    if matches:
-        match_text = "\n".join(f"  - {m}" for m in matches[:10])
-        extra = f"\n  ... and {len(matches) - 10} more" if len(matches) > 10 else ""
+    if per_server:
+        total = sum(len(found) for _, found in per_server)
+        shown = 10 if len(per_server) == 1 else 5
+        blocks = []
+        for label, found in per_server:
+            lines = "\n".join(f"  - {m}" for m in found[:shown])
+            more = f"\n  ... and {len(found) - shown} more in {label}" if len(found) > shown else ""
+            blocks.append(f"{lines}{more}")
         return CheckResult(
             check_id=check_id,
             title=task.title,
             passed=False,
             detail=(
-                f"Found '{pattern}' in {len(matches)} bug-shaped location(s){scope}, fetched live from "
-                f"{component} ({where}).{notes}\n{match_text}{extra}{not_searched}\n\n{task.if_found}"
+                f"Found '{pattern}' in {total} bug-shaped location(s){scope}, fetched live from "
+                f"{component} ({where}).{notes}\n" + "\n".join(blocks) + f"{not_searched}\n\n{task.if_found}"
             ),
             severity=task.severity,
         )
