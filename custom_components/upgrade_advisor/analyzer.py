@@ -320,7 +320,9 @@ before any section. Four cases:
   footer. This case takes precedence over the two "safe to upgrade" cases: \
   an unverified check must never be hidden behind a safe verdict.
 
-SILENCE RULE — a check that found nothing relevant gets ZERO words. Never \
+SILENCE RULE — a check that found nothing relevant gets ZERO words (a \
+check that could not run is not "nothing relevant": "UNVERIFIED:" checks \
+and "NOT SEARCHED —" servers always go under "Could not verify"). Never \
 write "no matches were found", "this fix is not relevant to you", or "this \
 does not apply to your installation" — omit the item entirely. A feature \
 being merely *present* in the install (N entities exist) is never a \
@@ -358,7 +360,9 @@ MECHANICAL RULE — apply this as arithmetic, not judgment. For each check, \
 count its "likely affected" lines. If that count is ZERO, the check is a \
 non-finding regardless of how many lines matched (except `server_version` \
 checks, see the VERSION CHECK RULE, and "UNVERIFIED:" checks, see the \
-UNVERIFIED RULE): it MUST NOT \
+UNVERIFIED RULE; a "NOT SEARCHED —" line is also exempt: even when the \
+check's matches are a non-finding, the servers on that line still go \
+under "Could not verify"): it MUST NOT \
 appear in any section, MUST NOT generate advice (no "trigger it to \
 verify", no "monitor after upgrading"), MUST NOT raise RISK_LEVEL, and \
 MUST NOT count toward BREAKING_CHANGES. How many entities or automations \
