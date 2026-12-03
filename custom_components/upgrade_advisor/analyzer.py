@@ -120,7 +120,8 @@ or use `entity_count` with both `integration` and `domain` set.
    an integration talks to (not HA itself) with a minimum
    Params: `integration` — "zwave_js" (zwave-js-server) or "fully_kiosk" \
    (the Fully Kiosk Browser app on each tablet); `pattern` (the minimum \
-   version the release requires, e.g. "3.12.0" — REQUIRED)
+   version the release requires, REQUIRED, as a plain JSON string such as \
+   "3.12.0" — NOT a regex like "3\\.12\\.0" and NOT a JSON number)
    Use for: release notes saying an integration now requires zwave-js-server \
    or Fully Kiosk Browser version X or newer. It compares ONLY those \
    versions: never use it for a Z-Wave JS driver (`zwave-js`) minimum or a \
@@ -248,7 +249,9 @@ X", the condition was not verified and the item MUST be omitted.
 
 VERSION CHECK RULE — `server_version` results compare versions; they have \
 no matched lines, so the GROUNDING and MECHANICAL rules do not apply to \
-them. Read the outcome from the start of the detail:
+them. They are the results tagged [server_version]. Read the outcome from \
+the start of the detail (a [server_version] result with none of these \
+prefixes failed with an error — treat it as UNVERIFIED):
 - "OK:" — a non-finding: zero words, no effect on RISK_LEVEL.
 - "BELOW:" — a breaking change. List it under Breaking Changes and Action \
   Required, naming each below-minimum device or server with its running \
@@ -312,6 +315,13 @@ and describe what changed.
 {check_pairs}
 
 ## Instructions
+VERSION CHECKS — checks tagged [server_version] have details starting with "OK:", "BELOW:" or \
+"UNVERIFIED:". UNVERIFIED means the version could not be read (e.g. the \
+integration has not reconnected yet or a tablet is offline), NOT that it \
+failed: an OK → UNVERIFIED pair is not a regression — mention it once as \
+"could not re-read the version" and do not count it in REGRESSIONS. \
+OK → BELOW is a regression.
+
 Classify each check pair:
 - OK — passed before, still passes now. Do not list individually; count them.
 - NEWLY FAILING — passed before, fails now. This is almost certainly caused \
@@ -587,16 +597,19 @@ def parse_post_upgrade_response(response_text: str) -> tuple[str, int]:
     return status, regressions
 
 
-def format_check_pairs(pairs: list[tuple[str, str, str, str, bool, bool]]) -> str:
+def format_check_pairs(pairs: list[tuple]) -> str:
     """Render pre/post check result pairs for the post-upgrade prompt.
 
-    Each pair is (title, severity, pre_detail, post_detail, pre_passed, post_passed).
+    Each pair is (title, severity, pre_detail, post_detail, pre_passed,
+    post_passed[, check_id]); the optional check type is shown so the prompt
+    can apply type-specific rules (server_version).
     """
     lines: list[str] = []
-    for title, severity, pre_detail, post_detail, pre_passed, post_passed in pairs:
+    for title, severity, pre_detail, post_detail, pre_passed, post_passed, *rest in pairs:
         pre_icon = "✅" if pre_passed else "❌"
         post_icon = "✅" if post_passed else "❌"
-        lines.append(f"**{title}** [{severity}]")
+        check_tag = f" [{rest[0]}]" if rest and rest[0] else ""
+        lines.append(f"**{title}**{check_tag} [{severity}]")
         lines.append(f"  BEFORE {pre_icon}: {pre_detail}")
         lines.append(f"  AFTER  {post_icon}: {post_detail}")
         lines.append("")

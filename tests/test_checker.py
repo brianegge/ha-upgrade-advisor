@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 
 from custom_components.upgrade_advisor.checker import (
@@ -23,6 +24,8 @@ from custom_components.upgrade_advisor.checker import (
     check_result_to_dict,
     check_task_from_dict,
     check_task_to_dict,
+    format_check_results,
+    is_unverified,
     parse_check_tasks,
     validate_check_pattern,
 )
@@ -853,10 +856,20 @@ async def test_check_unavailable_entities_global(hass: HomeAssistant) -> None:
     assert "sensor.diag" not in result.detail
 
 
-def _zwave_entry(server_version: str | None, title: str = "Z-Wave JS"):
-    """A loaded zwave_js config entry whose client reports `server_version`."""
+def _entry(title: str, unique_id: str | None = None, state: ConfigEntryState = ConfigEntryState.LOADED):
+    """A mock enabled config entry in `state`."""
     entry = MagicMock()
     entry.title = title
+    entry.entry_id = f"id_{title}_{unique_id}"
+    entry.unique_id = unique_id
+    entry.disabled_by = None
+    entry.state = state
+    return entry
+
+
+def _zwave_entry(server_version: str | None, title: str = "Z-Wave JS", unique_id: str | None = None, **kw):
+    """A zwave_js config entry whose client reports `server_version`."""
+    entry = _entry(title, unique_id, **kw)
     if server_version is None:
         entry.runtime_data.client.version = None
     else:
@@ -870,7 +883,7 @@ def _zwave_entry(server_version: str | None, title: str = "Z-Wave JS"):
 
 async def _run_server_version(hass: HomeAssistant, entries: list, **task_kwargs) -> CheckResult:
     task = CheckTask(check="server_version", title="zwave-js-server 3.12.0+", **task_kwargs)
-    with patch.object(hass.config_entries, "async_loaded_entries", return_value=entries):
+    with patch.object(hass.config_entries, "async_entries", return_value=entries):
         return await _check_server_version(hass, task)
 
 
@@ -911,7 +924,7 @@ async def test_server_version_not_loaded(hass: HomeAssistant) -> None:
     """No loaded entry at all is unverified."""
     result = await _run_server_version(hass, [], integration="zwave_js", pattern="3.12.0")
     assert result.passed is False
-    assert result.detail.startswith("UNVERIFIED: 'zwave_js' is not loaded")
+    assert result.detail.startswith("UNVERIFIED: 'zwave_js' is not set up")
 
 
 async def test_server_version_missing_minimum(hass: HomeAssistant) -> None:
@@ -929,10 +942,9 @@ async def test_server_version_unsupported_integration(hass: HomeAssistant) -> No
     assert result.detail.startswith("UNVERIFIED: cannot read a server version for 'matter'")
 
 
-def _fully_entry(name: str, version: str | None):
-    """A loaded fully_kiosk config entry whose coordinator reports `version`."""
-    entry = MagicMock()
-    entry.title = name
+def _fully_entry(name: str, version: str | None, **kw):
+    """A fully_kiosk config entry whose coordinator reports `version`."""
+    entry = _entry(name, **kw)
     entry.runtime_data.data = (
         {} if version is None else {"deviceName": name, "deviceModel": "SM-T290", "appVersionName": version}
     )
@@ -964,3 +976,87 @@ async def test_server_version_fully_kiosk_one_tablet_silent(hass: HomeAssistant)
     assert result.passed is False
     assert result.detail.startswith("UNVERIFIED: Hall: Fully Kiosk Browser version not reported")
     assert "Kitchen: Fully Kiosk Browser 1.61.4-play" in result.detail
+
+
+@pytest.mark.parametrize("pattern", [r"3\.12\.0", "^3.12.0$", "3.12.x", "latest"])
+async def test_server_version_rejects_non_version_minimum(hass: HomeAssistant, pattern: str) -> None:
+    """A regex or other non-version minimum is UNVERIFIED, never read as its first number."""
+    result = await _run_server_version(hass, [_zwave_entry("3.9.1")], integration="zwave_js", pattern=pattern)
+    assert result.passed is False
+    assert result.detail.startswith("UNVERIFIED: no usable minimum version")
+
+
+@pytest.mark.parametrize("pattern", ["3.12.0", "v3.12.0", ">=3.12.0", ">= 3.12.0", " 3.12 "])
+async def test_server_version_accepts_minimum_spellings(hass: HomeAssistant, pattern: str) -> None:
+    """Common spellings of a minimum all compare as 3.12(.0)."""
+    result = await _run_server_version(hass, [_zwave_entry("3.9.1")], integration="zwave_js", pattern=pattern)
+    assert result.detail.startswith("BELOW:")
+
+
+@pytest.mark.parametrize(
+    ("running", "passed"),
+    [("3.12.0-beta.1", False), ("3.12.0rc2", False), ("3.12.0", True), ("3.12.1-beta.1", True), ("3.12.0-play", True)],
+)
+async def test_server_version_pre_release(hass: HomeAssistant, running: str, passed: bool) -> None:
+    """A pre-release of the required version is below it; a vendor suffix is not."""
+    result = await _run_server_version(hass, [_zwave_entry(running)], integration="zwave_js", pattern="3.12.0")
+    assert result.passed is passed
+
+
+def test_parse_check_tasks_coerces_server_version_minimum() -> None:
+    """A JSON number or null minimum becomes empty (3.10 would read as 3.1); other fields become strings."""
+    raw = (
+        '[{"check": "server_version", "integration": "zwave_js", "pattern": 3.10},'
+        ' {"check": "server_version", "integration": "zwave_js", "pattern": null},'
+        ' {"check": "grep_config", "pattern": 5, "title": null}]'
+    )
+    tasks = parse_check_tasks(raw)
+    assert [t.pattern for t in tasks] == ["", "", "5"]
+    assert tasks[2].title == "Check 3"
+
+
+async def test_server_version_counts_entries_not_loaded(hass: HomeAssistant) -> None:
+    """A tablet stuck in setup retry is UNVERIFIED, not silently left out."""
+    entries = [
+        _fully_entry("Kitchen", "1.62.0-play"),
+        _fully_entry("Hall", None, state=ConfigEntryState.SETUP_RETRY),
+    ]
+    result = await _run_server_version(hass, entries, integration="fully_kiosk", pattern="1.60")
+    assert result.passed is False
+    assert result.detail.startswith("UNVERIFIED: Hall: Fully Kiosk Browser not loaded (setup_retry)")
+
+
+async def test_server_version_skips_disabled_entries(hass: HomeAssistant) -> None:
+    """A disabled entry is not part of the installation."""
+    disabled = _fully_entry("Old", None)
+    disabled.disabled_by = "user"
+    result = await _run_server_version(
+        hass, [_fully_entry("Kitchen", "1.62.0-play"), disabled], integration="fully_kiosk", pattern="1.60"
+    )
+    assert result.passed is True
+
+
+async def test_server_version_disambiguates_equal_titles(hass: HomeAssistant) -> None:
+    """Two networks with the default title are told apart by home id."""
+    entries = [_zwave_entry("3.12.0", unique_id="111"), _zwave_entry("3.9.1", unique_id="222")]
+    result = await _run_server_version(hass, entries, integration="zwave_js", pattern="3.12.0")
+    assert result.detail.startswith("BELOW: Z-Wave JS [222]: zwave-js-server 3.9.1")
+
+
+def test_is_unverified() -> None:
+    """Only undecided server_version results are unverified."""
+
+    def r(check_id: str, passed: bool, detail: str) -> CheckResult:
+        return CheckResult(check_id=check_id, title="t", passed=passed, detail=detail)
+
+    assert is_unverified(r("server_version", False, "UNVERIFIED: x"))
+    assert is_unverified(r("server_version", False, "Check failed with an error"))
+    assert not is_unverified(r("server_version", False, "BELOW: x"))
+    assert not is_unverified(r("server_version", True, "OK: x"))
+    assert not is_unverified(r("grep_config", False, "UNVERIFIED: x"))
+
+
+def test_format_check_results_shows_check_type() -> None:
+    """The summary prompt needs the check type to apply the VERSION CHECK RULE."""
+    text = format_check_results([CheckResult(check_id="server_version", title="ZW", passed=True, detail="OK: x")])
+    assert "**ZW** [server_version] [info]" in text

@@ -43,6 +43,7 @@ from .checker import (
     check_task_from_dict,
     check_task_to_dict,
     format_check_results,
+    is_unverified,
     parse_check_tasks,
 )
 from .community import (
@@ -365,7 +366,9 @@ class UpgradeAdvisorCoordinator:
         except Exception:
             # If summary fails, use the raw check results as the report
             _LOGGER.exception("Phase 3 failed, using raw check results")
-            failed_count = sum(1 for r in check_results if not r.passed)
+            # An unverified version check is not a breaking change (the
+            # summary prompt's VERSION CHECK RULE), so it does not count here.
+            failed_count = sum(1 for r in check_results if not r.passed and not is_unverified(r))
             return AnalysisResult(
                 report=(
                     f"# {component_name} {current_version} → {target_version}"
@@ -839,6 +842,7 @@ class UpgradeAdvisorCoordinator:
                         post.detail,
                         True,
                         post.passed,
+                        post.check_id,
                     )
                 )
             else:
@@ -850,6 +854,7 @@ class UpgradeAdvisorCoordinator:
                         post.detail,
                         pre.passed,
                         post.passed,
+                        post.check_id,
                     )
                 )
 
@@ -874,7 +879,11 @@ class UpgradeAdvisorCoordinator:
             )
             status, regressions = (
                 "unknown",
-                sum(1 for p in post_results if not p.passed and pre_by_title.get(p.title, p).passed),
+                sum(
+                    1
+                    for p in post_results
+                    if not p.passed and not is_unverified(p) and pre_by_title.get(p.title, p).passed
+                ),
             )
         else:
             status, regressions = parse_post_upgrade_response(response_text)
