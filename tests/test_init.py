@@ -341,7 +341,7 @@ async def test_two_phase_marks_invented_citation(hass: HomeAssistant, caplog) ->
         "RISK_LEVEL: Low\nBREAKING_CHANGES: 0"
     )
     result = await _two_phase(coordinator, [_PLAN_ZWAVE, summary])
-    assert "automations.yaml:7: [UNVERIFIED — no check produced this line]" in result.report
+    assert "automations.yaml:7 [UNVERIFIED — no check produced this line]: hwaccel_args" in result.report
     assert "report cited 1 line(s) no check produced: automations.yaml:7" in caplog.text
 
 

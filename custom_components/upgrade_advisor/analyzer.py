@@ -294,7 +294,7 @@ shown together:
 ## {component_name} {current_version} → {target_version}
 
 VERDICT-FIRST RULE — immediately after the heading, a one-line verdict, \
-before any section. Three cases:
+before any section. Four cases:
 - Something needs fixing BEFORE upgrading: one line naming what, e.g. \
   "**2 automations reference the removed `foo.bar` service — fix before \
   upgrading.**"
@@ -311,6 +311,12 @@ before any section. Three cases:
   upgrading, (4) the RISK_LEVEL and BREAKING_CHANGES footer lines. \
   Nothing else — do not add sections restating that each check found \
   nothing.
+- Nothing needs fixing, but one or more checks are "UNVERIFIED:" (see the \
+  UNVERIFIED RULE): "**No problems found, but N check(s) could not be \
+  verified — confirm them before upgrading.**" Then the backup line, the \
+  Could not verify section, What's New For You if it has content, and the \
+  footer. This case takes precedence over the two "safe to upgrade" cases: \
+  an unverified check must never be hidden behind a safe verdict.
 
 SILENCE RULE — a check that found nothing relevant gets ZERO words. Never \
 write "no matches were found", "this fix is not relevant to you", or "this \
@@ -367,16 +373,20 @@ After the verdict line, include ONLY sections that have real content:
    informational line each. Include the PR or release note reference from \
    the check context.
 
-2. **Breaking Changes** — ONLY checks with a likely-affected line, with quoted lines \
-   + classifications per the grounding rule above. If all passed, omit this \
-   section entirely (the verdict line already says so).
+2. **Breaking Changes** — ONLY checks with a likely-affected line (quoted \
+   with classifications per the grounding rule above) and "BELOW:" \
+   `server_version` checks (per the VERSION CHECK RULE above). If there are \
+   none, omit this section entirely (the verdict line already says so).
 
 3. **Action Required** — Only if something ACTUALLY needs to be done \
    before upgrading. Must reference a specific "likely affected" line. \
    Omit if nothing is concretely affected, apart from `server_version` \
-   checks per the VERSION CHECK RULE below.
+   checks per the VERSION CHECK RULE above.
 
 4. **Risk Assessment** — ONLY if risk is Medium or High. Omit for Low risk.
+
+5. **Could not verify** — every "UNVERIFIED:" check, per the UNVERIFIED \
+   RULE. Never omit it when such a check exists.
 
 Keep it short and factual. A no-impact upgrade report is exactly the \
 heading, verdict, and backup lines (before the RISK_LEVEL footer).
@@ -650,9 +660,10 @@ def add_release_link(report: str, release_url: str) -> str:
     return f"{report.rstrip()}\n\n[Full release notes]({release_url})"
 
 
-# A `path:line:` citation — the path must contain a dot or slash so that
-# timestamps (13:13:) and bare numbers are not mistaken for file references.
-_CITATION_RE = re.compile(r"(?<![\w:])([A-Za-z0-9_\-./]*[./][A-Za-z0-9_\-./]*):(\d+):")
+# A `path:line` citation of a config file, with or without a trailing colon.
+# The path must end in a config extension, so timestamps (13:13:05), host:port
+# pairs (frigate.local:5000) and version strings are not mistaken for files.
+_CITATION_RE = re.compile(r"(?<![\w:/.\-])([A-Za-z0-9_\-./]*\.(?:ya?ml|json)):(\d+)\b(?![.:]?\d)")
 
 
 def verify_report_citations(report: str, check_results: str) -> tuple[str, list[str]]:
