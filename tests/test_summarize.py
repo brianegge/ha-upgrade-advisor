@@ -114,8 +114,7 @@ async def test_summarize_devices_emits_integration_domain_totals(hass: HomeAssis
     ]
 
     device_reg = MagicMock()
-    device_reg.devices = MagicMock()
-    device_reg.devices.values.return_value = [device]
+    device_reg.devices = [device]
     entity_reg = MagicMock()
     entity_reg.entities = MagicMock()
     entity_reg.entities.values.return_value = entities
@@ -144,3 +143,20 @@ async def test_build_installation_context_excluded(hass: HomeAssistant) -> None:
     context = build_installation_context(hass, include_automations=False, include_addons=False)
     assert context["automations"] == "Automations excluded from analysis."
     assert context["addons"] == "Add-ons excluded from analysis."
+
+
+def test_device_entries_handles_both_registry_shapes() -> None:
+    """Current HA iterates entries; older HA iterates ids and needs .values()."""
+    from custom_components.upgrade_advisor.summarize import _device_entries
+
+    device = MagicMock()
+    current = MagicMock()
+    current.devices = [device]
+    assert _device_entries(current) == [device]
+
+    class _OldMapping(dict):
+        pass
+
+    old = MagicMock()
+    old.devices = _OldMapping({"dev1": device})
+    assert _device_entries(old) == [device]

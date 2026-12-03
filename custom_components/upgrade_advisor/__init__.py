@@ -34,6 +34,7 @@ from .analyzer import (
     format_check_pairs,
     parse_post_upgrade_response,
     parse_response,
+    verify_report_citations,
 )
 from .checker import (
     CheckResult,
@@ -382,6 +383,21 @@ class UpgradeAdvisorCoordinator:
                 target_version=target_version,
                 check_tasks=list(tasks),
                 check_results=list(check_results),
+            )
+
+        # The summariser is told never to invent match content, but the same
+        # checks summarised twice produced one report quoting the real matched
+        # lines and one quoting config lines no check had returned. Verify
+        # every citation against the results it was actually given.
+        summary_response, unsupported = verify_report_citations(summary_response, results_text)
+        if unsupported:
+            _LOGGER.warning(
+                "%s %s → %s: report cited %d line(s) no check produced: %s",
+                component_name,
+                current_version,
+                target_version,
+                len(unsupported),
+                ", ".join(unsupported),
             )
 
         risk_level, breaking_count = parse_response(summary_response)
