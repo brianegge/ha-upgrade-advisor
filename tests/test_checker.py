@@ -887,7 +887,7 @@ async def test_server_version_below_minimum(hass: HomeAssistant) -> None:
     result = await _run_server_version(hass, [_zwave_entry("3.9.1")], integration="zwave_js", pattern="v3.12.0")
     assert result.passed is False
     assert "Running zwave-js-server 3.9.1" in result.detail
-    assert "is BELOW the required 3.12.0" in result.detail
+    assert "BELOW the required 3.12.0" in result.detail
 
 
 async def test_server_version_not_connected(hass: HomeAssistant) -> None:
@@ -902,3 +902,38 @@ async def test_server_version_unsupported_integration(hass: HomeAssistant) -> No
     result = await _run_server_version(hass, [], integration="matter", pattern="1.0")
     assert result.passed is False
     assert "Cannot read the server version for 'matter'" in result.detail
+
+
+def _fully_entry(name: str, version: str | None):
+    """A loaded fully_kiosk config entry whose coordinator reports `version`."""
+    entry = MagicMock()
+    entry.title = name
+    entry.runtime_data.data = (
+        {} if version is None else {"deviceName": name, "deviceModel": "SM-T290", "appVersionName": version}
+    )
+    return entry
+
+
+async def test_server_version_fully_kiosk_play_suffix(hass: HomeAssistant) -> None:
+    """A '-play' build of the required version passes (not sorted as a pre-release)."""
+    result = await _run_server_version(
+        hass, [_fully_entry("Kitchen tablet", "1.61.4-play")], integration="fully_kiosk", pattern="1.61.4"
+    )
+    assert result.passed is True
+    assert "Kitchen tablet: Fully Kiosk Browser 1.61.4-play (SM-T290)" in result.detail
+
+
+async def test_server_version_fully_kiosk_one_tablet_old(hass: HomeAssistant) -> None:
+    """With several tablets, one old app fails the check and is named."""
+    entries = [_fully_entry("Kitchen", "1.62.0-play"), _fully_entry("Hall", "1.59.1-play")]
+    result = await _run_server_version(hass, entries, integration="fully_kiosk", pattern="1.60")
+    assert result.passed is False
+    assert "Kitchen: Fully Kiosk Browser 1.62.0-play" in result.detail
+    assert "BELOW the required 1.60: Hall: Fully Kiosk Browser 1.59.1-play" in result.detail
+
+
+async def test_server_version_fully_kiosk_no_data(hass: HomeAssistant) -> None:
+    """A tablet that has not reported yet is unverified."""
+    result = await _run_server_version(hass, [_fully_entry("Kitchen", None)], integration="fully_kiosk", pattern="1.60")
+    assert result.passed is False
+    assert "Unverified" in result.detail

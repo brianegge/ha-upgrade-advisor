@@ -116,12 +116,13 @@ or use `entity_count` with both `integration` and `domain` set.
    Params: `pattern` (e.g. "light.turn_on")
    Use for: verifying services that may be renamed or removed
 
-6. `server_version` — Compare the version of an integration's EXTERNAL \
-   server (one the integration connects to, not HA itself) with a minimum
-   Params: `integration` (currently only "zwave_js", i.e. zwave-js-server), \
-   `pattern` (the minimum version the release requires, e.g. "3.12.0")
-   Use for: release notes saying an integration now requires server/driver \
-   version X or newer. ALWAYS use this rather than `entity_count` for such a \
+6. `server_version` — Compare the version of the EXTERNAL server or app \
+   an integration talks to (not HA itself) with a minimum
+   Params: `integration` — "zwave_js" (zwave-js-server) or "fully_kiosk" \
+   (the Fully Kiosk Browser app on each tablet); `pattern` (the minimum \
+   version the release requires, e.g. "3.12.0")
+   Use for: release notes saying an integration now requires server, \
+   driver or app version X or newer. ALWAYS use this rather than `entity_count` for such a \
    requirement — an integration being in use says nothing about whether \
    its server is already new enough. Only for integrations in the installed \
    list.

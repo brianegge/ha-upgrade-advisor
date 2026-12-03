@@ -870,7 +870,11 @@ async def _check_entity_count(hass: HomeAssistant, task: CheckTask) -> CheckResu
     )
 
 
-def _zwave_js_server_version(hass: HomeAssistant) -> tuple[str, str] | None:
+# A version a reader found: (device label or "", version string, extra detail).
+type _FoundVersion = tuple[str, str, str]
+
+
+def _zwave_js_server_version(hass: HomeAssistant) -> list[_FoundVersion]:
     """Read the version of the zwave-js-server the zwave_js integration is connected to.
 
     The integration exchanges version info with the server on connect, so this
@@ -878,87 +882,110 @@ def _zwave_js_server_version(hass: HomeAssistant) -> tuple[str, str] | None:
     or a standalone container — not an add-on version, which uses a different
     numbering.
     """
+    found: list[_FoundVersion] = []
     for entry in hass.config_entries.async_loaded_entries("zwave_js"):
         client = getattr(getattr(entry, "runtime_data", None), "client", None)
         info = getattr(client, "version", None)
         if info is None or not getattr(info, "server_version", None):
             continue
-        return (
-            str(info.server_version),
-            f"zwave-js {info.driver_version}, schema {info.min_schema_version}-{info.max_schema_version}",
+        found.append(
+            (
+                "",
+                str(info.server_version),
+                f"zwave-js {info.driver_version}, schema {info.min_schema_version}-{info.max_schema_version}",
+            )
         )
-    return None
+    return found
 
 
-# Integrations whose external server version can be read from the running
-# integration. Each reader returns (server_version, extra_detail) or None.
+def _fully_kiosk_app_version(hass: HomeAssistant) -> list[_FoundVersion]:
+    """Read the Fully Kiosk Browser app version from each connected tablet.
+
+    The coordinator polls the app's getDeviceInfo; `appVersionName` is what the
+    tablet reports (e.g. "1.61.4-play"). One entry per tablet.
+    """
+    found: list[_FoundVersion] = []
+    for entry in hass.config_entries.async_loaded_entries("fully_kiosk"):
+        data = getattr(getattr(entry, "runtime_data", None), "data", None)
+        if not isinstance(data, dict) or not data.get("appVersionName"):
+            continue
+        label = str(data.get("deviceName") or entry.title)
+        model = data.get("deviceModel")
+        found.append((label, str(data["appVersionName"]), f"{model}" if model else ""))
+    return found
+
+
+# Integrations whose external server/app version can be read from the running
+# integration: domain -> (what the version belongs to, reader).
 _SERVER_VERSION_READERS = {
     "zwave_js": ("zwave-js-server", _zwave_js_server_version),
+    "fully_kiosk": ("Fully Kiosk Browser", _fully_kiosk_app_version),
 }
+
+# Leading dotted-number part of a version. Vendor suffixes such as Fully's
+# "-play" would otherwise parse as a pre-release and sort below the release.
+_VERSION_CORE = re.compile(r"\d+(?:\.\d+)*")
+
+
+def _version_core(version: str) -> AwesomeVersion | None:
+    match = _VERSION_CORE.search(version.strip().lstrip("vV"))
+    return AwesomeVersion(match.group(0)) if match else None
+
+
+def _describe_found(name: str, item: _FoundVersion) -> str:
+    label, version, extra = item
+    where = f"{label}: " if label else ""
+    suffix = f" ({extra})" if extra else ""
+    return f"{where}{name} {version}{suffix}"
 
 
 async def _check_server_version(hass: HomeAssistant, task: CheckTask) -> CheckResult:
-    """Compare the version of an integration's external server against a minimum.
+    """Compare the version of an integration's external server or app against a minimum.
 
     `integration` names the integration; `pattern` holds the minimum version the
-    release requires (e.g. "3.12.0"). The detail always states the running
-    version so the report can quote it.
+    release requires (e.g. "3.12.0"). The detail always states each running
+    version so the report can quote it. With several devices (tablets), every
+    one must meet the minimum.
     """
+
+    def result(passed: bool, detail: str) -> CheckResult:
+        return CheckResult(
+            check_id="server_version", title=task.title, passed=passed, detail=detail, severity=task.severity
+        )
+
     reader = _SERVER_VERSION_READERS.get(task.integration)
     if reader is None:
-        return CheckResult(
-            check_id="server_version",
-            title=task.title,
-            passed=False,
-            detail=(
-                f"Cannot read the server version for '{task.integration}' — "
-                f"supported: {', '.join(sorted(_SERVER_VERSION_READERS))}. Unverified."
-            ),
-            severity=task.severity,
+        return result(
+            False,
+            f"Cannot read the server version for '{task.integration}' — "
+            f"supported: {', '.join(sorted(_SERVER_VERSION_READERS))}. Unverified.",
         )
-    server_name, read = reader
+    name, read = reader
     found = read(hass)
-    if found is None:
-        return CheckResult(
-            check_id="server_version",
-            title=task.title,
-            passed=False,
-            detail=(
-                f"'{task.integration}' is not loaded or not connected; "
-                f"could not read the {server_name} version. Unverified."
-            ),
-            severity=task.severity,
+    if not found:
+        return result(
+            False,
+            f"'{task.integration}' is not loaded or not connected; could not read the {name} version. Unverified.",
         )
-    running, extra = found
-    required = task.pattern.strip().lstrip("v")
-    if not required:
-        return CheckResult(
-            check_id="server_version",
-            title=task.title,
-            passed=True,
-            detail=f"Running {server_name} {running} ({extra}); no minimum version given.",
-            severity=task.severity,
-        )
+    running = "; ".join(_describe_found(name, item) for item in found)
+    required_text = task.pattern.strip().lstrip("vV")
+    if not required_text:
+        return result(True, f"Running {running}; no minimum version given.")
     try:
-        ok = AwesomeVersion(running) >= AwesomeVersion(required)
+        required = _version_core(required_text)
+        below = []
+        for item in found:
+            have = _version_core(item[1])
+            if required is None or have is None:
+                raise AwesomeVersionException
+            if have < required:
+                below.append(item)
     except AwesomeVersionException:
-        return CheckResult(
-            check_id="server_version",
-            title=task.title,
-            passed=False,
-            detail=(
-                f"Running {server_name} {running} ({extra}); could not compare against required {required}. Unverified."
-            ),
-            severity=task.severity,
-        )
-    verdict = "meets" if ok else "is BELOW"
-    return CheckResult(
-        check_id="server_version",
-        title=task.title,
-        passed=ok,
-        detail=f"Running {server_name} {running} ({extra}), which {verdict} the required {required}.",
-        severity=task.severity,
-    )
+        return result(False, f"Running {running}; could not compare against required {required_text}. Unverified.")
+    if not below:
+        return result(True, f"Running {running}, which meets the required {required_text}.")
+    too_old = "; ".join(_describe_found(name, item) for item in below)
+    return result(False, f"Running {running}. BELOW the required {required_text}: {too_old}.")
 
 
 def format_check_results(results: list[CheckResult]) -> str:
