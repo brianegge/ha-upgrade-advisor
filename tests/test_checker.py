@@ -945,6 +945,7 @@ async def test_server_version_unsupported_integration(hass: HomeAssistant) -> No
 def _fully_entry(name: str, version: str | None, **kw):
     """A fully_kiosk config entry whose coordinator reports `version`."""
     entry = _entry(name, **kw)
+    entry.runtime_data.last_update_success = True
     entry.runtime_data.data = (
         {} if version is None else {"deviceName": name, "deviceModel": "SM-T290", "appVersionName": version}
     )
@@ -1060,3 +1061,12 @@ def test_format_check_results_shows_check_type() -> None:
     """The summary prompt needs the check type to apply the VERSION CHECK RULE."""
     text = format_check_results([CheckResult(check_id="server_version", title="ZW", passed=True, detail="OK: x")])
     assert "**ZW** [server_version] [info]" in text
+
+
+async def test_server_version_fully_kiosk_stale_data(hass: HomeAssistant) -> None:
+    """A tablet that stopped responding is still compared, but marked as last seen."""
+    tablet = _fully_entry("Kitchen", "1.61.4-play")
+    tablet.runtime_data.last_update_success = False
+    result = await _run_server_version(hass, [tablet], integration="fully_kiosk", pattern="1.60")
+    assert result.passed is True
+    assert "Kitchen: Fully Kiosk Browser 1.61.4-play (SM-T290, last seen; tablet not responding)" in result.detail

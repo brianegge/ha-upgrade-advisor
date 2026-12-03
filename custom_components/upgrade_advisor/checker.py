@@ -970,12 +970,18 @@ def _fully_kiosk_app_version(hass: HomeAssistant) -> list[_FoundVersion]:
         if (reason := _not_loaded(entry)) is not None:
             found.append((str(entry.title), None, reason))
             continue
-        data = getattr(getattr(entry, "runtime_data", None), "data", None)
+        coordinator = getattr(entry, "runtime_data", None)
+        data = getattr(coordinator, "data", None)
         data = data if isinstance(data, dict) else {}
         label = str(data.get("deviceName") or entry.title)
         version = data.get("appVersionName")
-        model = data.get("deviceModel")
-        found.append((label, str(version) if version else None, str(model) if model else ""))
+        notes = [str(data["deviceModel"])] if data.get("deviceModel") else []
+        # A tablet that went offline after setup stays loaded and keeps its last
+        # data. The version is still compared (apps rarely change while
+        # offline), but the report says it is the last one seen.
+        if version and getattr(coordinator, "last_update_success", True) is False:
+            notes.append("last seen; tablet not responding")
+        found.append((label, str(version) if version else None, ", ".join(notes)))
     return found
 
 
