@@ -63,6 +63,18 @@ or use `entity_count` with both `integration` and `domain` set.
    the bug (e.g. `device_class:\\s*$` or `device_class:\\s*(null|none)\\b`). \
    Matching a common keyword is noise; matching the bug shape is signal.
 
+   KEY-NAME TOLERANCE: a regex that misses the key entirely is the WORST \
+   outcome — the check reports "no matches" and the report calls the \
+   installation clean when it is not. You are guessing key names from prose \
+   in release notes, and prose pluralises loosely: a note about "zones and \
+   masks" describes keys that may be spelled `mask:` or `masks:`, `zone:` \
+   or `zones:`, and a note about "detectors" covers `detector:` too. When \
+   you are not certain of the exact spelling, make the regex tolerant of \
+   both — `masks?:`, not `masks:` — and of the singular/plural and \
+   snake_case/camelCase variants you can reasonably expect. A slightly wide \
+   regex is recoverable via `unaffected_shape`; a regex that matches \
+   nothing is a silent false negative.
+
    If you cannot narrow the regex to the bug shape, set `unaffected_shape` \
    to a regex that matches a WELL-FORMED occurrence. Lines that also match \
    `unaffected_shape` will be discarded as benign. For the example above, \
@@ -89,6 +101,39 @@ or use `entity_count` with both `integration` and `domain` set.
    Params: `pattern` (e.g. "light.turn_on")
    Use for: verifying services that may be renamed or removed
 
+6. `grep_remote_config` — Search an EXTERNAL server's own config file, fetched
+   live from that server over its API
+   Params: `component` (integration domain, e.g. "frigate"), `pattern` (regex),
+   optional `section` (top-level config key), optional `unaffected_shape` (regex)
+
+   SECTION SCOPING: if the release note names the part of the config the change
+   lives in — a top-level key such as `go2rtc`, `genai`, `record`, `snapshots`,
+   `detectors`, `ffmpeg` or `ui` — you MUST set `section` to that key. The
+   search is then confined to that block and line numbers still refer to the
+   real file. This matters because unrelated sections use similar words: a note
+   about "go2rtc streams that transcode using hardware acceleration" is about
+   the `go2rtc` section, NOT about `hwaccel_args` under `ffmpeg`, and a keyword
+   regex cannot tell them apart. Scoping makes a misaimed pattern return
+   nothing instead of quoting unrelated lines as evidence. Omit `section` only
+   when the change can genuinely appear anywhere in the config.
+
+   Within the scoped section, still write the pattern against the SHAPE the
+   note describes, and remember the section's own syntax: go2rtc stream
+   definitions are strings like `ffmpeg:CAM#video=h264#hardware=vaapi`, so the
+   hardware-acceleration marker there is `#hardware=`, not `hwaccel_args`.
+   Use for: breaking changes to the configuration of a server that runs outside
+   Home Assistant.
+   Available on this installation for: {remote_configs}
+
+## EXTERNAL SERVER RULE
+`grep_config` and `automation_references` search ONLY Home Assistant's own config directory. Many upgrades are for servers that run outside Home Assistant — an add-on, or a separate machine — and keep their own configuration file that Home Assistant never sees and never parses.
+
+When a breaking change is about the EXTERNAL server's own configuration (for example Frigate's `config.yml`: its detectors, masks, record or GenAI settings), you MUST use `grep_remote_config` with the right `component`. Never fall back to `grep_config` for it. A keyword grep of automations.yaml, scripts.yaml or a Lovelace dashboard is not evidence about a file that lives on another machine, and reporting such hits is worse than reporting nothing.
+
+If the component is NOT in the `grep_remote_config` list above, its config cannot be read from here — create NO check for that breaking change at all, rather than grepping Home Assistant's files as a substitute.
+
+Home Assistant's own conversation, AI task and LLM entities are unrelated to an external server's built-in AI provider configuration. They are configured separately, in different files, with different provider lists. Never cite one as evidence about the other, and never call a Home Assistant AI integration "relevant" to an external server's AI settings.
+
 ## Output
 
 JSON array of check objects with these fields:
@@ -99,6 +144,8 @@ JSON array of check objects with these fields:
 - `pattern`: regex (for grep_config, automation_references, service_exists)
 - `unaffected_shape`: optional regex for grep_config — lines matching this are \
   filtered out as benign
+- `component`: integration domain whose own config to search (grep_remote_config)
+- `section`: top-level config key to confine the search to (grep_remote_config)
 - `integration`: domain name (for entity_count)
 - `if_found`: message if matches found
 - `if_not_found`: message if no matches
@@ -106,10 +153,17 @@ JSON array of check objects with these fields:
 Create checks in this order:
 1. `backup_recent`
 2. Breaking changes — ONLY for integrations in the installed list
-3. New features / opportunities — for each new feature relevant to an INSTALLED \
-   integration, check for existing usage. Use severity "post_upgrade". Include \
-   the PR link or release note reference in `context`. Set `if_found` to describe \
-   the opportunity.
+3. New features / opportunities — for each new feature or fix relevant to an \
+   INSTALLED integration, check for existing usage. Use severity "post_upgrade". \
+   Include the PR link or release note reference in `context`. Set `if_found` \
+   to describe the opportunity.
+
+   If a feature or fix only applies to specific hardware or a device class \
+   (e.g. a cellular WAN modem, a specific bulb model, a particular sensor \
+   type), look for that device in the Devices list above first. If the \
+   device is not listed and no check can confirm it exists, do NOT create \
+   the check — a fix for hardware the user does not own is never worth \
+   reporting. If it IS listed, name the confirmed device in `context`.
 
 Output ONLY the JSON array, no other text."""
 
@@ -140,12 +194,34 @@ matches and you include it in the report, you MUST:
   - **likely affected** — the line shape matches the bug described in the release notes
   - **likely safe** — the line uses the feature but not the bug shape
   - **unclear** — cannot tell without reviewing the surrounding YAML
-- If you cannot point at any line you'd label "likely affected" or \
-  "unclear", the check is a non-finding: omit it entirely per the SILENCE \
-  RULE below. Matches whose every line is "likely safe" are the same as no \
-  matches — do NOT write an INFO line about them, and do NOT pad with vague \
-  warnings like "review these to ensure they are correctly formed" — that \
-  is noise, not advice.
+- A check is reportable ONLY if at least one quoted line is \
+  **likely affected**. If every matched line is "likely safe" or "unclear", \
+  the check is a NON-FINDING: omit it entirely per the SILENCE RULE below. \
+  Do NOT write an INFO line about it, and do NOT pad with vague warnings \
+  like "review these to ensure they are correctly formed" — that is noise, \
+  not advice.
+- "unclear" is NOT a reason to report. An unclear line means the grep matched \
+  a common keyword instead of the bug shape — that is a flaw in the check, \
+  not a problem in the installation. Never promote an "unclear" line into a \
+  breaking change, and never turn one into an Action Required item such as \
+  "review the surrounding YAML to determine whether it applies". If the only \
+  way to know is to read the config by hand, you have no finding.
+- WRONG-FILE TEST — before labelling any line "likely affected", confirm the \
+  file it came from is the file the release note is actually about. A \
+  breaking change in an EXTERNAL server's own configuration (Frigate's \
+  config.yml, an add-on's options, another machine's settings file) is never \
+  evidenced by a line in Home Assistant's automations.yaml, scripts.yaml, \
+  configuration.yaml or a Lovelace dashboard. If the release note describes \
+  the external server's config but every quoted path is a Home Assistant \
+  file, the check searched the wrong system: omit it entirely and do not \
+  count it in BREAKING_CHANGES.
+
+UNVERIFIED RULE — a check whose detail begins with "COULD NOT VERIFY" did \
+not run to completion; nothing was searched. Report it under its own \
+"Could not verify" heading, stating plainly what was not checked and why, \
+so the reader knows to check it by hand. Never describe it as clean or \
+passing, never present it as a confirmed breaking change, and never count \
+it in BREAKING_CHANGES.
 
 Do NOT invent or paraphrase match content. If the detail says `foo.yaml:42: \
 bar: baz`, quote it as `foo.yaml:42: bar: baz`. Do not summarize it as "a \
@@ -158,24 +234,42 @@ shown together:
 ## {component_name} {current_version} → {target_version}
 
 VERDICT-FIRST RULE — immediately after the heading, a one-line verdict, \
-before any section:
-- If no check found concrete impact: "**None of these changes affect your \
-  installation — safe to upgrade.**" When this is the verdict, the ENTIRE \
-  report is exactly three parts, in this order: (1) that verdict line, \
-  (2) one line about backups — a confirmation based on the backup_recent \
-  check result if present, otherwise a reminder to take a fresh backup \
-  before upgrading, (3) the RISK_LEVEL and BREAKING_CHANGES footer lines. \
-  Nothing else — do not add sections restating that each check found nothing.
-- If something IS affected: one line naming what, e.g. "**2 automations \
-  reference the removed `foo.bar` service — fix before upgrading.**"
+before any section. Three cases:
+- Something needs fixing BEFORE upgrading: one line naming what, e.g. \
+  "**2 automations reference the removed `foo.bar` service — fix before \
+  upgrading.**"
+- Nothing needs fixing, but the release contains improvements relevant to \
+  this installation (per the RELEVANCE rule below): "**Safe to upgrade — \
+  this release improves <integration(s)> for you.**" Follow with the \
+  backup line, the What's New For You section, and the footer.
+- Nothing needs fixing and nothing relevant is new: "**None of these \
+  changes affect your installation — safe to upgrade.**" When this is the \
+  verdict, the ENTIRE report is exactly four parts, in this order: \
+  (1) the component/version heading, (2) that verdict line, (3) one line \
+  about backups — a confirmation based on the backup_recent check result \
+  if present, otherwise a reminder to take a fresh backup before \
+  upgrading, (4) the RISK_LEVEL and BREAKING_CHANGES footer lines. \
+  Nothing else — do not add sections restating that each check found \
+  nothing.
 
 SILENCE RULE — a check that found nothing relevant gets ZERO words. Never \
 write "no matches were found", "this fix is not relevant to you", or "this \
 does not apply to your installation" — omit the item entirely. A feature \
-being merely *present* in the install (N entities exist) is NOT impact; \
-"verify your settings after upgrading" with no evidence of a problem is \
-noise, not a finding. Only report items where the checks produced concrete \
-evidence the user is affected or can adopt something new.
+being merely *present* in the install (N entities exist) is never a \
+warning, an action item, or a reason to raise risk; at most it qualifies \
+an item for What's New For You under the RELEVANCE rule. "Verify your \
+settings after upgrading" with no evidence of a problem is noise, not a \
+finding.
+
+RELEVANCE rule for What's New For You — this section is informational: \
+one line per item, no advice, no risk language, no "verify after \
+upgrading". Include an item ONLY if:
+- the change applies integration-wide to an integration the user actively \
+  uses (a check confirmed its entities), OR
+- the change applies to specific hardware/devices AND a check confirmed \
+  that specific device or entity type exists in this installation.
+NEVER write a conditional item: if the line would need "if you have/use \
+X", the condition was not verified and the item MUST be omitted.
 
 MECHANICAL RULE — apply this as arithmetic, not judgment. For each check, \
 count its "likely affected" + "unclear" lines. If that count is ZERO, the \
@@ -191,9 +285,9 @@ BREAKING_CHANGES is 0.
 
 After the verdict line, include ONLY sections that have real content:
 
-1. **What's New For You** — new features/opportunities where check results \
-   show the user's devices or automations actually benefit. Include the PR \
-   or release note reference from the check context.
+1. **What's New For You** — items passing the RELEVANCE rule, one \
+   informational line each. Include the PR or release note reference from \
+   the check context.
 
 2. **Breaking Changes** — ONLY failed or unclear checks, with quoted lines \
    + classifications per the grounding rule above. If all passed, omit this \
@@ -304,7 +398,9 @@ devices lists above. Omit all others completely.
 2. **Prerequisites** — things that must be done BEFORE upgrading
 3. **Deprecations** — things that still work but should be migrated, only for \
 installed integrations
-4. **New Features** — relevant new capabilities for installed integrations only
+4. **New Features** — relevant new capabilities for installed integrations \
+only. Never conditional on unconfirmed hardware — if the line would need \
+"if you have/use X", omit it.
 5. **Recommended Actions** — ordered checklist of what to do before/after upgrading
 6. **Risk Assessment** — ONLY if Medium or High, with brief justification
 
@@ -353,6 +449,7 @@ def build_planning_prompt(
         integrations=context.get("integrations", "No integrations found."),
         devices=context.get("devices", "No devices found."),
         hacs_components=hacs_components,
+        remote_configs=context.get("remote_configs", "none"),
     )
 
 
@@ -395,6 +492,57 @@ def build_single_pass_prompt(
         addons=context.get("addons", "No add-ons found."),
         hacs_components=hacs_components,
     )
+
+
+_HEADING_RE = re.compile(r"^## (.+)$", re.MULTILINE)
+
+# A `path:line:` citation — the path must contain a dot or slash so that
+# timestamps (13:13:) and bare numbers are not mistaken for file references.
+_CITATION_RE = re.compile(r"(?<![\w:])([A-Za-z0-9_\-./]*[./][A-Za-z0-9_\-./]*):(\d+):")
+
+
+def verify_report_citations(report: str, check_results: str) -> tuple[str, list[str]]:
+    """Flag file:line citations that no check actually produced.
+
+    The summary prompt forbids inventing match content, but a prompt cannot
+    enforce it: the same checks summarised twice produced one report quoting
+    the real matched lines and one quoting four `hwaccel_args:` lines that
+    appeared in no check result. Every citation is therefore checked against
+    the results the summariser was given, and anything unsupported is marked
+    in place so a fabricated line can never read as evidence.
+
+    Returns (annotated_report, unsupported_citations).
+    """
+    if not report or not check_results:
+        return report, []
+
+    supported = {
+        f"{m.group(1)}:{m.group(2)}" for m in _CITATION_RE.finditer(check_results)
+    }
+    unsupported: list[str] = []
+
+    def _mark(match: re.Match[str]) -> str:
+        key = f"{match.group(1)}:{match.group(2)}"
+        if key in supported:
+            return match.group(0)
+        unsupported.append(key)
+        return f"{match.group(0)} [UNVERIFIED — no check produced this line]"
+
+    return _CITATION_RE.sub(_mark, report), unsupported
+
+
+def add_release_link(report: str, release_url: str) -> str:
+    """Link the report's component heading to the full release notes.
+
+    The heading is generated by the LLM; the link is applied here so it is
+    always present and always correct. Falls back to a trailing link line if
+    the report has no heading.
+    """
+    if not release_url or not report:
+        return report
+    if _HEADING_RE.search(report):
+        return _HEADING_RE.sub(rf"## [\1]({release_url})", report, count=1)
+    return f"{report.rstrip()}\n\n[Full release notes]({release_url})"
 
 
 def parse_response(response_text: str) -> tuple[str, int]:

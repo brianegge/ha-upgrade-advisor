@@ -8,8 +8,11 @@ import re
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+import aiohttp
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +46,10 @@ class CheckTask:
     # is about. Use this to separate "uses the feature" from "hit by the bug."
     unaffected_shape: str = ""
     files: str = "*.yaml"
+    # Confines a grep_remote_config search to one top-level YAML block, so a
+    # pattern aimed at the wrong part of the file returns nothing instead of
+    # quoting unrelated lines as evidence.
+    section: str = ""
     integration: str = ""
     domain: str = ""
     entity_id: str = ""
@@ -100,6 +107,7 @@ def parse_check_tasks(raw_json: str) -> list[CheckTask]:
                 pattern=item.get("pattern", ""),
                 unaffected_shape=item.get("unaffected_shape", ""),
                 files=item.get("files", "*.yaml"),
+                section=item.get("section", ""),
                 integration=item.get("integration", ""),
                 domain=item.get("domain", ""),
                 entity_id=item.get("entity_id", ""),
@@ -134,6 +142,7 @@ async def _run_single_check(hass: HomeAssistant, task: CheckTask) -> CheckResult
     """Run a single check task."""
     dispatch = {
         "grep_config": _check_grep_config,
+        "grep_remote_config": _check_grep_remote_config,
         "entity_available": _check_entity_available,
         "automation_references": _check_automation_references,
         "unavailable_entities": _check_unavailable_entities,
@@ -156,6 +165,48 @@ async def _run_single_check(hass: HomeAssistant, task: CheckTask) -> CheckResult
 
 
 _MAX_FILE_SIZE_BYTES = 2_000_000
+
+# Files grep_config never opens. Matched lines are quoted verbatim into an LLM
+# prompt, so a file whose entire purpose is holding credentials stays out of
+# scope no matter what pattern the planner asks for.
+_EXCLUDED_BASENAMES = frozenset({"secrets.yaml"})
+
+# Values for these keys are stripped from matched lines before they leave this
+# module. Belt and braces for the files that are in scope: a Lovelace card or a
+# package can legitimately carry an api_key next to the thing being searched.
+_SECRET_KEY_RE = re.compile(
+    r"([\w-]*(?:password|passwd|token|api[_-]?key|secret|credential)[\w-]*)"
+    r"(\s*[:=]\s*)(\S.*)$",
+    re.IGNORECASE,
+)
+
+
+def _redact(line: str) -> str:
+    """Blank out secret-looking values in a line bound for the LLM prompt."""
+    return _SECRET_KEY_RE.sub(r"\1\2<redacted>", line)
+
+
+def _grep_lines(
+    content: str,
+    label: str,
+    regex: re.Pattern[str],
+    disqualifier: re.Pattern[str] | None,
+) -> tuple[list[str], int]:
+    """Grep one blob of text. Returns (matches, disqualified_count).
+
+    Matches are formatted `label:line_num: content` so the summary prompt's
+    grounding rule can quote a real file:line for every claim it makes.
+    """
+    matches: list[str] = []
+    disqualified = 0
+    for line_num, line in enumerate(content.split("\n"), 1):
+        if not regex.search(line):
+            continue
+        if disqualifier is not None and disqualifier.search(line):
+            disqualified += 1
+            continue
+        matches.append(f"{label}:{line_num}: {_redact(line.strip())}")
+    return matches, disqualified
 
 
 def _grep_files_sync(
@@ -190,6 +241,8 @@ def _grep_files_sync(
     disqualified = 0
     files_searched = 0
     for search_file in unique_files:
+        if search_file.name.lower() in _EXCLUDED_BASENAMES:
+            continue
         try:
             if search_file.stat().st_size > _MAX_FILE_SIZE_BYTES:
                 continue
@@ -201,13 +254,9 @@ def _grep_files_sync(
             relative = search_file.relative_to(config_dir)
         except ValueError:
             relative = search_file
-        for line_num, line in enumerate(content.split("\n"), 1):
-            if not regex.search(line):
-                continue
-            if disqualifier is not None and disqualifier.search(line):
-                disqualified += 1
-                continue
-            matches.append(f"{relative}:{line_num}: {line.strip()}")
+        file_matches, file_disqualified = _grep_lines(content, str(relative), regex, disqualifier)
+        matches.extend(file_matches)
+        disqualified += file_disqualified
     return matches, disqualified, files_searched
 
 
@@ -267,6 +316,222 @@ async def _check_grep_config(hass: HomeAssistant, task: CheckTask) -> CheckResul
         detail=(
             f"Searched {files_searched} YAML files — no bug-shaped matches for "
             f"'{pattern}'{disqualified_note}.\n\n{task.if_not_found}"
+        ),
+        severity=task.severity,
+    )
+
+
+def _mask_to_section(content: str, section: str) -> tuple[str, bool]:
+    """Blank every line outside one top-level YAML block, keeping line numbers.
+
+    Returns (masked_content, section_found). Lines outside the block become
+    empty strings rather than being removed, so reported line numbers still
+    refer to the real file.
+    """
+    lines = content.split("\n")
+    header = re.compile(rf"^{re.escape(section)}\s*:")
+    start = next((i for i, line in enumerate(lines) if header.match(line)), None)
+    if start is None:
+        return "", False
+
+    masked = [""] * len(lines)
+    masked[start] = lines[start]
+    for j in range(start + 1, len(lines)):
+        line = lines[j]
+        # A non-blank line at column 0 starts the next top-level block.
+        if line.strip() and not line[0].isspace():
+            break
+        masked[j] = line
+    return "\n".join(masked), True
+
+
+class RemoteConfigError(Exception):
+    """A remote server's configuration could not be read."""
+
+
+_REMOTE_CONFIG_TIMEOUT = aiohttp.ClientTimeout(total=20)
+
+
+async def _fetch_frigate_config(hass: HomeAssistant, entry: ConfigEntry) -> tuple[str, str]:
+    """Fetch Frigate's own config.yml over its HTTP API.
+
+    Frigate runs outside Home Assistant and keeps its configuration on its own
+    host, so the only way to check it is to ask Frigate for it. Returns
+    (label, text); raises RemoteConfigError if it cannot be read.
+    """
+    url = (entry.data.get("url") or "").rstrip("/")
+    if not url:
+        raise RemoteConfigError("the Frigate config entry has no URL")
+
+    session = async_create_clientsession(
+        hass,
+        verify_ssl=entry.data.get("validate_ssl", True),
+        # Frigate is routinely addressed by bare IP, which the default
+        # cookie jar refuses to store cookies for.
+        cookie_jar=aiohttp.CookieJar(unsafe=True),
+    )
+
+    username = entry.data.get("username") or ""
+    if username:
+        # The authenticated port (8971) needs a JWT; it comes back as a cookie
+        # this session reuses for the config request. The unauthenticated port
+        # (5000) has auth disabled and answers /api/login with 404, which is
+        # not an error here — the config request will succeed anyway.
+        async with session.post(
+            f"{url}/api/login",
+            json={"user": username, "password": entry.data.get("password") or ""},
+            timeout=_REMOTE_CONFIG_TIMEOUT,
+        ) as login_resp:
+            if login_resp.status not in (200, 404):
+                raise RemoteConfigError(f"login returned HTTP {login_resp.status}")
+
+    async with session.get(f"{url}/api/config/raw", timeout=_REMOTE_CONFIG_TIMEOUT) as resp:
+        if resp.status in (401, 403):
+            raise RemoteConfigError(
+                f"/api/config/raw returned HTTP {resp.status} — reading the config "
+                "requires the admin role"
+            )
+        if resp.status != 200:
+            raise RemoteConfigError(f"/api/config/raw returned HTTP {resp.status}")
+        body = await resp.text()
+
+    # /api/config/raw is labelled text/plain but the body is a JSON-encoded
+    # string (a JSONResponse wrapping a str), so it arrives quoted with escaped
+    # newlines. Unwrap it, tolerating a future version that sends real text.
+    try:
+        decoded = json.loads(body)
+    except json.JSONDecodeError:
+        return "frigate/config.yml", body
+    if not isinstance(decoded, str):
+        return "frigate/config.yml", body
+    return "frigate/config.yml", decoded
+
+
+# Components whose server-side config this integration knows how to fetch.
+_REMOTE_CONFIG_FETCHERS = {
+    "frigate": _fetch_frigate_config,
+}
+
+
+def async_remote_config_components(hass: HomeAssistant) -> list[str]:
+    """Domains grep_remote_config can actually read on this installation.
+
+    Fed to the planning prompt so the LLM only plans a remote check for a
+    component that is both supported here and actually configured.
+    """
+    return [
+        domain
+        for domain in sorted(_REMOTE_CONFIG_FETCHERS)
+        if hass.config_entries.async_entries(domain)
+    ]
+
+
+def _unverified(task: CheckTask, reason: str) -> CheckResult:
+    """A check that did not run. Never reported as clean — see UNVERIFIED RULE."""
+    return CheckResult(
+        check_id="grep_remote_config",
+        title=task.title,
+        passed=False,
+        detail=f"COULD NOT VERIFY: {reason}",
+        severity=task.severity,
+    )
+
+
+async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> CheckResult:
+    """Search an external server's own config file, fetched from that server."""
+    component = task.component or task.integration
+    pattern = task.pattern
+
+    if not component:
+        return _unverified(task, "no component specified for the remote config check")
+    if not pattern:
+        return _unverified(task, f"no pattern specified for the {component} config check")
+
+    fetcher = _REMOTE_CONFIG_FETCHERS.get(component)
+    if fetcher is None:
+        return _unverified(
+            task,
+            f"{component} keeps its configuration outside Home Assistant and this "
+            f"integration has no reader for it — its config was NOT searched",
+        )
+
+    entries = hass.config_entries.async_entries(component)
+    if not entries:
+        return CheckResult(
+            check_id="grep_remote_config",
+            title=task.title,
+            passed=True,
+            detail=f"{component} is not configured in Home Assistant — nothing to check.",
+            severity=task.severity,
+        )
+
+    try:
+        regex = re.compile(pattern, re.IGNORECASE)
+    except re.error as err:
+        return _unverified(task, f"invalid pattern {pattern!r}: {err}")
+
+    disqualifier: re.Pattern[str] | None = None
+    if task.unaffected_shape:
+        try:
+            disqualifier = re.compile(task.unaffected_shape, re.IGNORECASE)
+        except re.error:
+            _LOGGER.warning(
+                "Invalid unaffected_shape regex for '%s': %s", task.title, task.unaffected_shape
+            )
+
+    try:
+        label, content = await fetcher(hass, entries[0])
+    except RemoteConfigError as err:
+        return _unverified(task, f"could not read the {component} config — {err}")
+    except (aiohttp.ClientError, TimeoutError) as err:
+        return _unverified(task, f"could not reach {component} to read its config — {err}")
+
+    scope = ""
+    if task.section:
+        content, found = _mask_to_section(content, task.section)
+        if not found:
+            return CheckResult(
+                check_id="grep_remote_config",
+                title=task.title,
+                passed=True,
+                detail=(
+                    f"{label} has no `{task.section}:` section — nothing to check.\n\n"
+                    f"{task.if_not_found}"
+                ),
+                severity=task.severity,
+            )
+        scope = f" within the `{task.section}:` section"
+
+    matches, disqualified = _grep_lines(content, label, regex, disqualifier)
+    line_count = content.count("\n") + 1
+    disqualified_note = (
+        f" ({disqualified} well-formed occurrence(s) filtered out by unaffected_shape)"
+        if disqualified
+        else ""
+    )
+
+    if matches:
+        match_text = "\n".join(f"  - {m}" for m in matches[:10])
+        extra = f"\n  ... and {len(matches) - 10} more" if len(matches) > 10 else ""
+        return CheckResult(
+            check_id="grep_remote_config",
+            title=task.title,
+            passed=False,
+            detail=(
+                f"Found '{pattern}' in {len(matches)} bug-shaped location(s) in {label}{scope} "
+                f"({line_count} lines, fetched live from {component})"
+                f"{disqualified_note}:\n{match_text}{extra}\n\n{task.if_found}"
+            ),
+            severity=task.severity,
+        )
+
+    return CheckResult(
+        check_id="grep_remote_config",
+        title=task.title,
+        passed=True,
+        detail=(
+            f"Searched {label}{scope} ({line_count} lines, fetched live from {component}) — "
+            f"no bug-shaped matches for '{pattern}'{disqualified_note}.\n\n{task.if_not_found}"
         ),
         severity=task.severity,
     )

@@ -9,13 +9,14 @@ from typing import Any
 from aiohttp import ClientSession
 from homeassistant.components.persistent_notification import async_create as async_create_notification
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
 from .analyzer import (
     AnalysisResult,
+    add_release_link,
     async_analyze,
     async_converse_with_agent,
     build_planning_prompt,
@@ -25,6 +26,7 @@ from .analyzer import (
     format_check_pairs,
     parse_post_upgrade_response,
     parse_response,
+    verify_report_citations,
 )
 from .checker import (
     CheckResult,
@@ -303,6 +305,21 @@ class UpgradeAdvisorCoordinator:
                 check_results=list(check_results),
             )
 
+        # The summariser is told never to invent match content, but the same
+        # 13 checks summarised twice produced one report quoting the real
+        # matched lines and one quoting config lines no check had returned.
+        # Verify every citation against the results it was actually given.
+        summary_response, unsupported = verify_report_citations(summary_response, results_text)
+        if unsupported:
+            _LOGGER.warning(
+                "%s %s → %s: report cited %d line(s) no check produced: %s",
+                component_name,
+                current_version,
+                target_version,
+                len(unsupported),
+                ", ".join(unsupported),
+            )
+
         risk_level, breaking_count = parse_response(summary_response)
 
         return AnalysisResult(
@@ -396,6 +413,11 @@ class UpgradeAdvisorCoordinator:
             context=context,
             hacs_components=hacs_components,
         )
+
+        # Link the heading to the full release notes
+        if not result.error:
+            update_state = self.hass.states.get(entity_id) if entity_id else None
+            result.report = add_release_link(result.report, _resolve_release_url(update_state, repo, target_version))
 
         # Store results
         self._store_result(result)
@@ -689,6 +711,17 @@ class UpgradeAdvisorCoordinator:
             lines.append(f"- {name}: {installed}{update_available}")
 
         return "\n".join(lines) if lines else "No HACS components detected."
+
+
+def _resolve_release_url(update_state: State | None, repo: str | None, target_version: str) -> str:
+    """Pick the best release-notes URL: entity attribute, else the GitHub tag page."""
+    if update_state is not None:
+        url = update_state.attributes.get("release_url") or ""
+        if url:
+            return url
+    if repo:
+        return f"https://github.com/{repo}/releases/tag/{target_version}"
+    return f"https://github.com/home-assistant/core/releases/tag/{target_version}"
 
 
 def _component_anchor(name: str) -> str:

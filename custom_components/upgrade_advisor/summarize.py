@@ -10,6 +10,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from .checker import async_remote_config_components
+
 
 @dataclass
 class DeviceModel:
@@ -29,8 +31,12 @@ def async_summarize_devices(hass: HomeAssistant) -> str:
     device_reg = dr.async_get(hass)
     entity_reg = er.async_get(hass)
 
-    # Map device_id → device entry
-    devices = {d.id: d for d in device_reg.devices.values()}
+    # Map device_id → device entry. Iterate rather than calling .values():
+    # DeviceRegistry.devices is a _DeprecatedDeviceRegistryItemsView whose
+    # __iter__ yields the DeviceEntry values, while every mapping method
+    # (.values(), .get(), subscription) is reported via report_usage and stops
+    # working in HA 2027.9.0.
+    devices = {d.id: d for d in device_reg.devices}
 
     # Group entities by device, then by integration+model
     integration_models: dict[str, dict[str, DeviceModel]] = defaultdict(dict)
@@ -185,9 +191,14 @@ def async_get_addon_list(hass: HomeAssistant) -> str:
 
 def build_installation_context(hass: HomeAssistant, include_automations: bool, include_addons: bool) -> dict[str, Any]:
     """Build the full installation context for the AI prompt."""
+    remote_configs = async_remote_config_components(hass)
     context: dict[str, Any] = {
         "integrations": async_get_integration_list(hass),
         "devices": async_summarize_devices(hass),
+        # Components whose own config file lives outside Home Assistant but can
+        # still be fetched and searched. Anything not listed here must not get
+        # a config check at all — see the EXTERNAL SERVER RULE in the prompt.
+        "remote_configs": ", ".join(remote_configs) if remote_configs else "none",
     }
 
     if include_automations:
