@@ -116,6 +116,20 @@ or use `entity_count` with both `integration` and `domain` set.
    Params: `pattern` (e.g. "light.turn_on")
    Use for: verifying services that may be renamed or removed
 
+6. `server_version` — Compare the version of the EXTERNAL server or app \
+   an integration talks to (not HA itself) with a minimum
+   Params: `integration` — "zwave_js" (zwave-js-server) or "fully_kiosk" \
+   (the Fully Kiosk Browser app on each tablet); `pattern` (the minimum \
+   version the release requires, REQUIRED, as a plain JSON string such as \
+   "3.12.0" — NOT a regex like "3\\.12\\.0" and NOT a JSON number)
+   Use for: release notes saying an integration now requires zwave-js-server \
+   or Fully Kiosk Browser version X or newer. It compares ONLY those \
+   versions: never use it for a Z-Wave JS driver (`zwave-js`) minimum or a \
+   schema number — omit those checks. ALWAYS use this rather than `entity_count` for such a \
+   requirement — an integration being in use says nothing about whether \
+   its server is already new enough. Only for integrations in the installed \
+   list.
+
 ## Output
 
 JSON array of check objects with these fields:
@@ -123,7 +137,8 @@ JSON array of check objects with these fields:
 - `title`: short description
 - `severity`: "breaking", "warning", or "post_upgrade"
 - `context`: why this matters (include the PR number or link from release notes if available)
-- `pattern`: regex (for grep_config, automation_references, service_exists)
+- `pattern`: regex (for grep_config, automation_references, service_exists); \
+  minimum version (for server_version)
 - `unaffected_shape`: optional regex for grep_config — lines matching this are \
   filtered out as benign
 - `integration`: integration domain name (for entity_count; entity scope for \
@@ -232,16 +247,35 @@ upgrading". Include an item ONLY if:
 NEVER write a conditional item: if the line would need "if you have/use \
 X", the condition was not verified and the item MUST be omitted.
 
+VERSION CHECK RULE — `server_version` results compare versions; they have \
+no matched lines, so the GROUNDING and MECHANICAL rules do not apply to \
+them. They are the results tagged [server_version]. Read the outcome from \
+the start of the detail (a [server_version] result with none of these \
+prefixes failed with an error — treat it as UNVERIFIED):
+- "OK:" — a non-finding: zero words, no effect on RISK_LEVEL.
+- "BELOW:" — a breaking change. List it under Breaking Changes and Action \
+  Required, naming each below-minimum device or server with its running \
+  version and the required version exactly as the detail gives them \
+  (e.g. "Update zwave-js-server from 3.11.0 to 3.12.0 or newer"). It counts \
+  toward BREAKING_CHANGES.
+- "UNVERIFIED:" — one Action Required line asking the reader to confirm \
+  the version manually ("Confirm zwave-js-server is 3.12.0 or newer"), \
+  quoting any running versions the detail does give. Never say an update \
+  is needed and never state a version the detail does not contain. It does \
+  not count toward BREAKING_CHANGES.
+
 MECHANICAL RULE — apply this as arithmetic, not judgment. For each check, \
 count its "likely affected" + "unclear" lines. If that count is ZERO, the \
-check is a non-finding regardless of how many lines matched: it MUST NOT \
+check is a non-finding regardless of how many lines matched (except \
+`server_version` checks, see the VERSION CHECK RULE): it MUST NOT \
 appear in any section, MUST NOT generate advice (no "trigger it to \
 verify", no "monitor after upgrading"), MUST NOT raise RISK_LEVEL, and \
 MUST NOT count toward BREAKING_CHANGES. How many entities or automations \
 merely *reference* an integration is dependency, not impact — match volume \
 alone must never raise the risk level. BREAKING_CHANGES counts exactly the \
 checks shown in the Breaking Changes section with a nonzero \
-likely-affected/unclear count, and RISK_LEVEL is Low whenever \
+likely-affected/unclear count, plus "BELOW:" `server_version` checks, \
+and RISK_LEVEL is Low whenever \
 BREAKING_CHANGES is 0.
 
 After the verdict line, include ONLY sections that have real content:
@@ -256,7 +290,8 @@ After the verdict line, include ONLY sections that have real content:
 
 3. **Action Required** — Only if something ACTUALLY needs to be done \
    before upgrading. Must reference a specific "likely affected" line. \
-   Omit if nothing is concretely affected.
+   Omit if nothing is concretely affected, apart from `server_version` \
+   checks per the VERSION CHECK RULE below.
 
 4. **Risk Assessment** — ONLY if risk is Medium or High. Omit for Low risk.
 
@@ -265,7 +300,8 @@ heading, verdict, and backup lines (before the RISK_LEVEL footer).
 
 End your response with:
 RISK_LEVEL: <Low|Medium|High>
-BREAKING_CHANGES: <number of checks with at least one likely-affected or unclear line>"""
+BREAKING_CHANGES: <number of checks with at least one likely-affected or unclear line, \
+plus "BELOW:" server_version checks>"""
 
 # Post-upgrade: re-run the same checks and describe the delta
 POST_UPGRADE_SUMMARY_PROMPT = """You are a Home Assistant upgrade advisor. The upgrade has \
@@ -279,6 +315,13 @@ and describe what changed.
 {check_pairs}
 
 ## Instructions
+VERSION CHECKS — checks tagged [server_version] have details starting with "OK:", "BELOW:" or \
+"UNVERIFIED:". UNVERIFIED means the version could not be read (e.g. the \
+integration has not reconnected yet or a tablet is offline), NOT that it \
+failed: an OK → UNVERIFIED pair is not a regression — mention it once as \
+"could not re-read the version" and do not count it in REGRESSIONS. \
+OK → BELOW is a regression.
+
 Classify each check pair:
 - OK — passed before, still passes now. Do not list individually; count them.
 - NEWLY FAILING — passed before, fails now. This is almost certainly caused \
@@ -362,7 +405,10 @@ any empty section):
 1. **Breaking Changes** — changes that WILL affect this installation. Only list \
 changes for integrations/platforms that appear in the installed integrations or \
 devices lists above. Omit all others completely.
-2. **Prerequisites** — things that must be done BEFORE upgrading
+2. **Prerequisites** — things that must be done BEFORE upgrading. No \
+installed versions are known in this mode, so phrase a minimum-version \
+requirement as a check ("Confirm zwave-js-server is 3.12.0 or newer"), never \
+as an assertion that an update is needed.
 3. **Deprecations** — things that still work but should be migrated, only for \
 installed integrations
 4. **New Features** — relevant new capabilities for installed integrations \
@@ -551,16 +597,19 @@ def parse_post_upgrade_response(response_text: str) -> tuple[str, int]:
     return status, regressions
 
 
-def format_check_pairs(pairs: list[tuple[str, str, str, str, bool, bool]]) -> str:
+def format_check_pairs(pairs: list[tuple]) -> str:
     """Render pre/post check result pairs for the post-upgrade prompt.
 
-    Each pair is (title, severity, pre_detail, post_detail, pre_passed, post_passed).
+    Each pair is (title, severity, pre_detail, post_detail, pre_passed,
+    post_passed[, check_id]); the optional check type is shown so the prompt
+    can apply type-specific rules (server_version).
     """
     lines: list[str] = []
-    for title, severity, pre_detail, post_detail, pre_passed, post_passed in pairs:
+    for title, severity, pre_detail, post_detail, pre_passed, post_passed, *rest in pairs:
         pre_icon = "✅" if pre_passed else "❌"
         post_icon = "✅" if post_passed else "❌"
-        lines.append(f"**{title}** [{severity}]")
+        check_tag = f" [{rest[0]}]" if rest and rest[0] else ""
+        lines.append(f"**{title}**{check_tag} [{severity}]")
         lines.append(f"  BEFORE {pre_icon}: {pre_detail}")
         lines.append(f"  AFTER  {post_icon}: {post_detail}")
         lines.append("")

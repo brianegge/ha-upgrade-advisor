@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import regex
+from awesomeversion import AwesomeVersion
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -74,6 +76,13 @@ def check_result_from_dict(data: dict) -> CheckResult:
     return CheckResult(**{k: v for k, v in data.items() if k in valid})
 
 
+def _as_str(value: object) -> str:
+    """Coerce a model-authored JSON field to a string; null becomes empty."""
+    if value is None:
+        return ""
+    return value if isinstance(value, str) else str(value)
+
+
 def parse_check_tasks(raw_json: str) -> list[CheckTask]:
     """Parse LLM output into structured check tasks."""
     # Extract JSON array from the response (LLM may wrap it in markdown)
@@ -92,24 +101,31 @@ def parse_check_tasks(raw_json: str) -> list[CheckTask]:
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             continue
+        check = _as_str(item.get("check")) or "unknown"
+        pattern = item.get("pattern")
+        # A server_version minimum written as a JSON number has already lost
+        # information (3.10 parses as 3.1), so drop it: the check then reports
+        # UNVERIFIED instead of comparing against the wrong version.
+        if check == "server_version" and not isinstance(pattern, str):
+            pattern = ""
         # These strings are model-authored and get echoed back into the
         # phase-3 prompt, so an injected instruction would ride along with
         # the check results. Flatten any markup before storing them.
         tasks.append(
             CheckTask(
-                check=item.get("check", "unknown"),
-                title=strip_markup(item.get("title", f"Check {i + 1}")),
-                severity=item.get("severity", "info"),
-                context=strip_markup(item.get("context", "")),
-                if_found=strip_markup(item.get("if_found", "")),
-                if_not_found=strip_markup(item.get("if_not_found", "")),
-                pattern=item.get("pattern", ""),
-                unaffected_shape=item.get("unaffected_shape", ""),
-                files=item.get("files", "*.yaml"),
-                integration=item.get("integration", ""),
-                domain=item.get("domain", ""),
-                entity_id=item.get("entity_id", ""),
-                component=item.get("component", ""),
+                check=check,
+                title=strip_markup(_as_str(item.get("title")) or f"Check {i + 1}"),
+                severity=_as_str(item.get("severity")) or "info",
+                context=strip_markup(_as_str(item.get("context"))),
+                if_found=strip_markup(_as_str(item.get("if_found"))),
+                if_not_found=strip_markup(_as_str(item.get("if_not_found"))),
+                pattern=_as_str(pattern),
+                unaffected_shape=_as_str(item.get("unaffected_shape")),
+                files=_as_str(item.get("files")) or "*.yaml",
+                integration=_as_str(item.get("integration")),
+                domain=_as_str(item.get("domain")),
+                entity_id=_as_str(item.get("entity_id")),
+                component=_as_str(item.get("component")),
             )
         )
     return tasks
@@ -146,6 +162,7 @@ async def _run_single_check(hass: HomeAssistant, task: CheckTask) -> CheckResult
         "backup_recent": _check_backup_recent,
         "service_exists": _check_service_exists,
         "entity_count": _check_entity_count,
+        "server_version": _check_server_version,
     }
 
     handler = dispatch.get(task.check)
@@ -868,12 +885,220 @@ async def _check_entity_count(hass: HomeAssistant, task: CheckTask) -> CheckResu
     )
 
 
+# One device or server a reader saw: (label or "", version or None, extra detail).
+# A None version means the entry is set up but has not reported a version, or
+# is not loaded at all (offline tablet, unreachable server) — extra says which.
+type _FoundVersion = tuple[str, str | None, str]
+
+
+def _active_entries(hass: HomeAssistant, domain: str) -> list[ConfigEntry]:
+    """Every enabled config entry of `domain`, loaded or not.
+
+    Deliberately not async_loaded_entries: an entry stuck in setup retry (a
+    tablet that was offline at boot) must still be counted, as unverified,
+    rather than silently left out of the comparison.
+    """
+    return [e for e in hass.config_entries.async_entries(domain) if not e.disabled_by]
+
+
+def _entry_labels(entries: list[ConfigEntry]) -> dict[str, str]:
+    """Label each entry by title when there are several; disambiguate equal titles.
+
+    Every Z-Wave network keeps the default title "Z-Wave JS" unless renamed, so
+    a colliding title gets the entry's unique id (the Z-Wave home id) appended.
+    """
+    if len(entries) < 2:
+        return {e.entry_id: "" for e in entries}
+    titles = [str(e.title) for e in entries]
+    labels = {}
+    for entry, title in zip(entries, titles, strict=True):
+        if titles.count(title) > 1:
+            title = f"{title} [{entry.unique_id or entry.entry_id[:8]}]"
+        labels[entry.entry_id] = title
+    return labels
+
+
+def _not_loaded(entry: ConfigEntry) -> str | None:
+    """Why `entry` cannot report a version, or None when it is loaded."""
+    if entry.state is ConfigEntryState.LOADED:
+        return None
+    return f"not loaded ({entry.state.value})"
+
+
+def _zwave_js_server_version(hass: HomeAssistant) -> list[_FoundVersion]:
+    """Read the version of every zwave-js-server the zwave_js integration uses.
+
+    The integration exchanges version info with the server on connect, so this
+    is the server actually in use — whether it runs as the add-on, Z-Wave JS UI,
+    or a standalone container — not an add-on version, which uses a different
+    numbering. Only the server version is compared; the driver version is shown
+    for context. On HA releases that kept the client in hass.data rather than
+    runtime_data the version reads as missing, so the check is UNVERIFIED.
+    """
+    entries = _active_entries(hass, "zwave_js")
+    labels = _entry_labels(entries)
+    found: list[_FoundVersion] = []
+    for entry in entries:
+        label = labels[entry.entry_id]
+        if (reason := _not_loaded(entry)) is not None:
+            found.append((label, None, reason))
+            continue
+        client = getattr(getattr(entry, "runtime_data", None), "client", None)
+        info = getattr(client, "version", None)
+        if info is None or not getattr(info, "server_version", None):
+            found.append((label, None, ""))
+            continue
+        found.append(
+            (
+                label,
+                str(info.server_version),
+                f"zwave-js {info.driver_version}, schema {info.min_schema_version}-{info.max_schema_version}",
+            )
+        )
+    return found
+
+
+def _fully_kiosk_app_version(hass: HomeAssistant) -> list[_FoundVersion]:
+    """Read the Fully Kiosk Browser app version from each tablet.
+
+    The coordinator polls the app's getDeviceInfo; `appVersionName` is what the
+    tablet reports (e.g. "1.61.4-play"). One entry per tablet.
+    """
+    entries = _active_entries(hass, "fully_kiosk")
+    found: list[_FoundVersion] = []
+    for entry in entries:
+        if (reason := _not_loaded(entry)) is not None:
+            found.append((str(entry.title), None, reason))
+            continue
+        coordinator = getattr(entry, "runtime_data", None)
+        data = getattr(coordinator, "data", None)
+        data = data if isinstance(data, dict) else {}
+        label = str(data.get("deviceName") or entry.title)
+        version = data.get("appVersionName")
+        notes = [str(data["deviceModel"])] if data.get("deviceModel") else []
+        # A tablet that went offline after setup stays loaded and keeps its last
+        # data. The version is still compared (apps rarely change while
+        # offline), but the report says it is the last one seen.
+        if version and getattr(coordinator, "last_update_success", True) is False:
+            notes.append("last seen; tablet not responding")
+        found.append((label, str(version) if version else None, ", ".join(notes)))
+    return found
+
+
+# Integrations whose external server/app version can be read from the running
+# integration: domain -> (what the version belongs to, reader).
+_SERVER_VERSION_READERS = {
+    "zwave_js": ("zwave-js-server", _zwave_js_server_version),
+    "fully_kiosk": ("Fully Kiosk Browser", _fully_kiosk_app_version),
+}
+
+# A minimum must be a plain dotted version, optionally written "v3.12.0" or
+# ">= 3.12.0". Anything else — notably a regex such as 3\.12\.0, which the
+# planner writes for every other check type — is rejected rather than read
+# as its first number.
+_MINIMUM = re.compile(r"\s*(?:>=?\s*)?[vV]?(\d+(?:\.\d+)*)\s*")
+
+# A running version: numeric core plus an optional suffix. Vendor suffixes such
+# as Fully's "-play" are ignored; a pre-release suffix (3.12.0-beta.1) ranks
+# the version below its own release.
+_RUNNING = re.compile(r"\s*[vV]?(\d+(?:\.\d+)*)(.*)", re.DOTALL)
+_PRE_RELEASE = re.compile(r"[-.+_~]?(?:alpha|beta|rc|dev|pre|preview|snapshot|a\d|b\d)", re.IGNORECASE)
+
+
+def _parse_minimum(text: str) -> AwesomeVersion | None:
+    match = _MINIMUM.fullmatch(text)
+    return AwesomeVersion(match.group(1)) if match else None
+
+
+def _meets(running: str, required: AwesomeVersion) -> bool | None:
+    """Whether `running` meets `required`; None when it cannot be parsed."""
+    match = _RUNNING.fullmatch(running)
+    if not match:
+        return None
+    core = AwesomeVersion(match.group(1))
+    if core != required:
+        return core > required
+    return not _PRE_RELEASE.match(match.group(2))
+
+
+def _describe_found(name: str, item: _FoundVersion) -> str:
+    label, version, extra = item
+    where = f"{label}: " if label else ""
+    if version is None:
+        return f"{where}{name} {extra or 'version not reported'}"
+    suffix = f" ({extra})" if extra else ""
+    return f"{where}{name} {version}{suffix}"
+
+
+async def _check_server_version(hass: HomeAssistant, task: CheckTask) -> CheckResult:
+    """Compare the version of an integration's external server or app against a minimum.
+
+    `integration` names the integration; `pattern` holds the minimum version the
+    release requires (e.g. "3.12.0"). Three outcomes, told apart by how the
+    detail starts: "OK:" (passed), "BELOW:" (an update is needed) and
+    "UNVERIFIED:" (could not decide — never a pass, never an assertion that an
+    update is needed). Every enabled entry must report a version that meets
+    the minimum; the detail lists each one.
+    """
+
+    def result(passed: bool, detail: str) -> CheckResult:
+        return CheckResult(
+            check_id="server_version", title=task.title, passed=passed, detail=detail, severity=task.severity
+        )
+
+    reader = _SERVER_VERSION_READERS.get(task.integration)
+    if reader is None:
+        return result(
+            False,
+            f"UNVERIFIED: cannot read a server version for '{task.integration}' "
+            f"(supported: {', '.join(sorted(_SERVER_VERSION_READERS))}).",
+        )
+    name, read = reader
+    found = read(hass)
+    if not found:
+        return result(False, f"UNVERIFIED: '{task.integration}' is not set up; could not read the {name} version.")
+    running = "; ".join(_describe_found(name, item) for item in found)
+    required_text = task.pattern.strip()
+    required = _parse_minimum(required_text)
+    if required is None:
+        return result(
+            False,
+            f"UNVERIFIED: no usable minimum version given (got {required_text!r}; expected e.g. '3.12.0'). "
+            f"Running {running}.",
+        )
+    required_text = str(required)
+    below: list[_FoundVersion] = []
+    unknown: list[_FoundVersion] = []
+    for item in found:
+        ok = _meets(item[1], required) if item[1] else None
+        if ok is None:
+            unknown.append(item)
+        elif not ok:
+            below.append(item)
+    if below:
+        too_old = "; ".join(_describe_found(name, item) for item in below)
+        return result(False, f"BELOW: {too_old} — below the required {required_text}. Running {running}.")
+    if unknown:
+        missing = "; ".join(_describe_found(name, item) for item in unknown)
+        return result(False, f"UNVERIFIED: {missing}. Running {running}; required {required_text}.")
+    return result(True, f"OK: running {running}, which meets the required {required_text}.")
+
+
+def is_unverified(result: CheckResult) -> bool:
+    """A server_version result that could not decide: neither a pass nor a breaking change.
+
+    Covers "UNVERIFIED:" details and a server_version check that raised (whose
+    detail is the generic error text, with no outcome prefix).
+    """
+    return result.check_id == "server_version" and not result.passed and not result.detail.startswith("BELOW:")
+
+
 def format_check_results(results: list[CheckResult]) -> str:
     """Format check results as markdown for the AI summary prompt."""
     lines: list[str] = []
     for r in results:
         icon = "✅" if r.passed else "❌"
-        lines.append(f"{icon} **{r.title}** [{r.severity}]")
+        lines.append(f"{icon} **{r.title}** [{r.check_id}] [{r.severity}]")
         lines.append(f"   {r.detail}")
         lines.append("")
     return "\n".join(lines)

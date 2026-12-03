@@ -258,3 +258,54 @@ async def test_coordinator_initial_state(hass: HomeAssistant) -> None:
     assert coordinator.risk_level == "unknown"
     assert coordinator.report is None
     assert coordinator.breaking_change_count == 0
+
+
+async def test_post_upgrade_fallback_does_not_count_unverified_version(hass: HomeAssistant, mock_converse) -> None:
+    """OK before, UNVERIFIED after (integration not reconnected) is no regression in the raw fallback."""
+    entry = MockConfigEntry(domain=DOMAIN, title="Mock AI Agent", data=MOCK_CONFIG.copy(), unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+
+    hass.states.async_set(
+        "update.home_assistant_core_update",
+        "off",
+        {"installed_version": "2026.4.3", "latest_version": "2026.4.3"},
+    )
+    pending = PendingAnalysis(
+        upgrade_type="Home Assistant Core",
+        component_name="Home Assistant",
+        entity_id="update.home_assistant_core_update",
+        from_version="2026.4.2",
+        target_version="2026.4.3",
+        created_at=datetime.now(tz=UTC).isoformat(),
+        check_tasks=[
+            {
+                "check": "server_version",
+                "title": "zwave-js-server 3.12.0+",
+                "severity": "breaking",
+                "integration": "zwave_js",
+                "pattern": "3.12.0",
+            },
+        ],
+        pre_results=[
+            {
+                "check_id": "server_version",
+                "title": "zwave-js-server 3.12.0+",
+                "passed": True,
+                "detail": "OK: running zwave-js-server 3.12.0, which meets the required 3.12.0.",
+                "severity": "breaking",
+            }
+        ],
+    )
+    coordinator.pending_store._entries = [pending]
+    coordinator.pending_store._loaded = True
+    mock_converse.side_effect = RuntimeError("agent down")
+
+    with patch.object(coordinator.pending_store, "async_save", new=AsyncMock()):
+        await coordinator.async_run_post_upgrade_checks()
+
+    assert coordinator.post_upgrade_status == "unknown"
+    assert coordinator.post_upgrade_regressions == 0
+    assert "UNVERIFIED: 'zwave_js' is not set up" in coordinator.post_upgrade_report
