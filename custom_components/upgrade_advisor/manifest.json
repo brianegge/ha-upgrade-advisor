@@ -17,5 +17,5 @@
   "requirements": [
     "regex>=2024.11.6"
   ],
-  "version": "1.0.21"
+  "version": "1.0.22"
 }
