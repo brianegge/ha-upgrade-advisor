@@ -605,7 +605,9 @@ def _mask_to_section(content: str, section: str) -> tuple[str, bool]:
     refer to the real file.
     """
     lines = content.split("\n")
-    header = re.compile(rf"^{re.escape(section)}\s*:")
+    # Plain, double-quoted and single-quoted keys are all valid YAML.
+    key = re.escape(section)
+    header = re.compile(rf"^(?:{key}|\"{key}\"|'{key}')\s*:")
     start = next((i for i, line in enumerate(lines) if header.match(line)), None)
     if start is None:
         return "", False
@@ -669,7 +671,15 @@ async def _fetch_frigate_config(hass: HomeAssistant, entry: ConfigEntry) -> tupl
                 )
             if resp.status != 200:
                 raise RemoteConfigError(f"/api/config/raw returned HTTP {resp.status}")
-            raw = await resp.content.read(_MAX_REMOTE_CONFIG_BYTES + 1)
+            # read(n) returns whatever has arrived, up to n bytes, so keep
+            # reading until EOF or one byte past the cap.
+            raw = b""
+            stream = resp.content
+            while len(raw) <= _MAX_REMOTE_CONFIG_BYTES:
+                chunk = await stream.read(_MAX_REMOTE_CONFIG_BYTES + 1 - len(raw))
+                if not chunk:
+                    break
+                raw += chunk
     finally:
         await session.close()
     if len(raw) > _MAX_REMOTE_CONFIG_BYTES:
@@ -728,7 +738,7 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
             "reader for it — its config was NOT searched",
         )
 
-    entries = hass.config_entries.async_entries(component)
+    entries = [e for e in hass.config_entries.async_entries(component) if not e.disabled_by]
     if not entries:
         return CheckResult(
             check_id=check_id,
@@ -755,48 +765,89 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
                 "Rejected unaffected_shape regex for '%s': %s (%s)", task.title, task.unaffected_shape, shape_rejection
             )
 
-    try:
-        label, content = await fetcher(hass, entries[0])
-    except RemoteConfigError as err:
-        return _unverified(task, check_id, f"could not read the {component} config — {err}")
-    except (aiohttp.ClientError, TimeoutError) as err:
-        return _unverified(task, check_id, f"could not reach {component} to read its config — {err}")
-
-    scope = ""
-    if task.section:
-        content, found = _mask_to_section(content, task.section)
-        if not found:
-            return CheckResult(
-                check_id=check_id,
-                title=task.title,
-                passed=True,
-                detail=f"{label} has no `{task.section}:` section — nothing to check.\n\n{task.if_not_found}",
-                severity=task.severity,
+    # Search every server: a clean first server must not hide an affected
+    # second one, and a server that could not be read is never "clean".
+    searched: list[str] = []
+    no_section: list[str] = []
+    unreadable: list[str] = []
+    # Matches per server, each with its own budget, so one server's hits can
+    # neither use up another's search nor crowd it out of the evidence.
+    per_server: list[tuple[str, list[str]]] = []
+    disqualified = 0
+    for entry in entries:
+        name = str(entry.title)
+        try:
+            label, content = await fetcher(hass, entry)
+        except RemoteConfigError as err:
+            unreadable.append(f"{name}: could not read the config — {err}")
+            continue
+        except (aiohttp.ClientError, TimeoutError) as err:
+            unreadable.append(f"{name}: could not reach the server — {err}")
+            continue
+        if len(entries) > 1:
+            # Keep the label a path (citations need one) but name the server.
+            # The entry id keeps it unique when titles collide or slug alike
+            # ("House NVR" and "House_NVR").
+            head, _, tail = label.rpartition("/")
+            slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name)
+            label = f"{head}/{slug}-{entry.entry_id[:8]}/{tail}"
+        if task.section:
+            content, found = _mask_to_section(content, task.section)
+            if not found:
+                no_section.append(label)
+                continue
+        try:
+            found_matches, found_disqualified, _ = await hass.async_add_executor_job(
+                _grep_text, content, label, compiled, disqualifier, None, _MAX_MATCHES
             )
-        scope = f" within the `{task.section}:` section"
+        except TimeoutError:
+            unreadable.append(f"{name}: search pattern timed out")
+            continue
+        if found_matches:
+            per_server.append((label, found_matches))
+        disqualified += found_disqualified
+        searched.append(f"{label} ({content.count(chr(10)) + 1} lines)")
 
-    try:
-        matches, disqualified, _ = await hass.async_add_executor_job(
-            _grep_text, content, label, compiled, disqualifier, None, _MAX_MATCHES
-        )
-    except TimeoutError:
-        return _unverified(task, check_id, f"search pattern timed out; {component} config not searched")
+    scope = f" within the `{task.section}:` section" if task.section else ""
+    where = "; ".join(searched)
+    notes = ""
+    if no_section:
+        notes += f" No `{task.section}:` section in: {', '.join(no_section)}."
+    if disqualified:
+        notes += f" {disqualified} well-formed occurrence(s) filtered out by unaffected_shape."
+    # Servers that could not be read alongside servers with matches: the
+    # summary's UNVERIFIED RULE reads this marker, so they are listed under
+    # "Could not verify" while the matches are still evaluated.
+    not_searched = f"\nNOT SEARCHED — {'; '.join(unreadable)}." if unreadable else ""
 
-    line_count = content.count("\n") + 1
-    source = f"{label}{scope} ({line_count} lines, fetched live from {component})"
-    disqualified_note = (
-        f" ({disqualified} well-formed occurrence(s) filtered out by unaffected_shape)" if disqualified else ""
-    )
-    if matches:
-        match_text = "\n".join(f"  - {m}" for m in matches[:10])
-        extra = f"\n  ... and {len(matches) - 10} more" if len(matches) > 10 else ""
+    if per_server:
+        total = sum(len(found) for _, found in per_server)
+        shown = 10 if len(per_server) == 1 else 5
+        blocks = []
+        for label, found in per_server:
+            lines = "\n".join(f"  - {m}" for m in found[:shown])
+            more = f"\n  ... and {len(found) - shown} more in {label}" if len(found) > shown else ""
+            blocks.append(f"{lines}{more}")
         return CheckResult(
             check_id=check_id,
             title=task.title,
             passed=False,
             detail=(
-                f"Found '{pattern}' in {len(matches)} bug-shaped location(s) in {source}"
-                f"{disqualified_note}:\n{match_text}{extra}\n\n{task.if_found}"
+                f"Found '{pattern}' in {total} bug-shaped location(s){scope}, fetched live from "
+                f"{component} ({where}).{notes}\n" + "\n".join(blocks) + f"{not_searched}\n\n{task.if_found}"
+            ),
+            severity=task.severity,
+        )
+    if unreadable:
+        clean = f" Searched clean: {where}." if searched else ""
+        return _unverified(task, check_id, f"{'; '.join(unreadable)}.{clean}{notes}")
+    if not searched:
+        return CheckResult(
+            check_id=check_id,
+            title=task.title,
+            passed=True,
+            detail=(
+                f"No `{task.section}:` section in {', '.join(no_section)} — nothing to check.\n\n{task.if_not_found}"
             ),
             severity=task.severity,
         )
@@ -804,7 +855,10 @@ async def _check_grep_remote_config(hass: HomeAssistant, task: CheckTask) -> Che
         check_id=check_id,
         title=task.title,
         passed=True,
-        detail=f"Searched {source} — no bug-shaped matches for '{pattern}'{disqualified_note}.\n\n{task.if_not_found}",
+        detail=(
+            f"Searched {where}{scope}, fetched live from {component} — no bug-shaped matches for "
+            f"'{pattern}'.{notes}\n\n{task.if_not_found}"
+        ),
         severity=task.severity,
     )
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+import hashlib
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -860,7 +861,8 @@ def _entry(title: str, unique_id: str | None = None, state: ConfigEntryState = C
     """A mock enabled config entry in `state`."""
     entry = MagicMock()
     entry.title = title
-    entry.entry_id = f"id_{title}_{unique_id}"
+    # Like a real (ULID) entry id: no spaces, distinct per entry.
+    entry.entry_id = hashlib.sha1(f"{title}/{unique_id}".encode()).hexdigest().upper()
     entry.unique_id = unique_id
     entry.disabled_by = None
     entry.state = state
@@ -1122,7 +1124,7 @@ async def _run_remote(hass: HomeAssistant, fetch_result=None, fetch_error=None, 
     task = CheckTask(check="grep_remote_config", title="Frigate config", component="frigate", **kw)
     with (
         patch.dict(checker._REMOTE_CONFIG_FETCHERS, {"frigate": fake_fetch}),
-        patch.object(hass.config_entries, "async_entries", return_value=[MagicMock() for _ in entries]),
+        patch.object(hass.config_entries, "async_entries", return_value=[_entry(name) for name in entries]),
     ):
         return await checker._check_grep_remote_config(hass, task)
 
@@ -1140,7 +1142,7 @@ async def test_remote_config_missing_section_is_clean(hass: HomeAssistant) -> No
     """A section the config does not have means nothing to check."""
     result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="provider", section="genai")
     assert result.passed is True
-    assert "has no `genai:` section" in result.detail
+    assert result.detail.startswith("No `genai:` section in frigate/config.yml — nothing to check.")
 
 
 async def test_remote_config_redacts_credentials(hass: HomeAssistant) -> None:
@@ -1156,7 +1158,7 @@ async def test_remote_config_fetch_failure_is_unverified(hass: HomeAssistant) ->
 
     result = await _run_remote(hass, fetch_error=RemoteConfigError("login returned HTTP 401"), pattern="genai")
     assert result.passed is False
-    assert result.detail == "UNVERIFIED: could not read the frigate config — login returned HTTP 401"
+    assert result.detail == "UNVERIFIED: frigate: could not read the config — login returned HTTP 401."
     assert is_unverified(result)
 
 
@@ -1214,5 +1216,227 @@ async def test_remote_config_components_lists_configured_only(hass: HomeAssistan
 
     with patch.object(hass.config_entries, "async_entries", return_value=[]):
         assert async_remote_config_components(hass) == []
-    with patch.object(hass.config_entries, "async_entries", return_value=[MagicMock()]):
+    with patch.object(hass.config_entries, "async_entries", return_value=[_entry("frigate")]):
         assert async_remote_config_components(hass) == ["frigate"]
+
+
+async def test_remote_config_no_match_passes(hass: HomeAssistant) -> None:
+    """A clean search says where it looked and that nothing matched."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="genai_provider")
+    assert result.passed is True
+    assert result.detail.startswith("Searched frigate/config.yml (14 lines), fetched live from frigate — no bug-shaped")
+
+
+async def test_remote_config_unaffected_shape_filters(hass: HomeAssistant) -> None:
+    """Well-formed occurrences are dropped by unaffected_shape; a rejected shape is ignored."""
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="enabled", unaffected_shape=r"enabled:\s*true")
+    assert result.passed is True
+    assert "1 well-formed occurrence(s) filtered out" in result.detail
+    result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="enabled", unaffected_shape="(a+)+b")
+    assert result.passed is False
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"component": ""}, "UNVERIFIED: no component specified"),
+        ({"pattern": ""}, "UNVERIFIED: no pattern specified for the frigate config check"),
+    ],
+)
+async def test_remote_config_missing_params(hass: HomeAssistant, kwargs: dict, expected: str) -> None:
+    """Missing component or pattern is unverified."""
+    from custom_components.upgrade_advisor import checker
+
+    task = CheckTask(check="grep_remote_config", title="t", **{"component": "frigate", "pattern": "x1", **kwargs})
+    result = await checker._check_grep_remote_config(hass, task)
+    assert result.detail.startswith(expected)
+
+
+async def test_remote_config_unreachable_and_timeout(hass: HomeAssistant) -> None:
+    """A network error or a search timeout is unverified."""
+    import aiohttp
+
+    result = await _run_remote(hass, fetch_error=aiohttp.ClientError("refused"), pattern="genai")
+    assert result.detail == "UNVERIFIED: frigate: could not reach the server — refused."
+    with patch("custom_components.upgrade_advisor.checker._grep_text", side_effect=TimeoutError):
+        result = await _run_remote(hass, _FRIGATE_CONFIG, pattern="genai")
+    assert result.detail == "UNVERIFIED: frigate: search pattern timed out."
+
+
+async def test_fetch_frigate_config_errors_and_plain_text(hass: HomeAssistant, aioclient_mock) -> None:
+    """No URL, a failed login, a 500, an oversized body; a plain-text body is used as-is."""
+    from custom_components.upgrade_advisor import checker
+
+    entry = MagicMock()
+    entry.data = {}
+    with pytest.raises(checker.RemoteConfigError, match="has no URL"):
+        await checker._fetch_frigate_config(hass, entry)
+
+    entry.data = {"url": "http://f1:8971", "username": "admin", "password": "pw"}
+    aioclient_mock.post("http://f1:8971/api/login", status=401)
+    with pytest.raises(checker.RemoteConfigError, match="login returned HTTP 401"):
+        await checker._fetch_frigate_config(hass, entry)
+
+    entry.data = {"url": "http://f2:5000"}
+    aioclient_mock.get("http://f2:5000/api/config/raw", status=500)
+    with pytest.raises(checker.RemoteConfigError, match="returned HTTP 500"):
+        await checker._fetch_frigate_config(hass, entry)
+
+    entry.data = {"url": "http://f3:5000"}
+    aioclient_mock.get("http://f3:5000/api/config/raw", text="mqtt:\n  host: x\n")
+    assert await checker._fetch_frigate_config(hass, entry) == ("frigate/config.yml", "mqtt:\n  host: x\n")
+
+    entry.data = {"url": "http://f4:5000"}
+    aioclient_mock.get("http://f4:5000/api/config/raw", text="x" * 50)
+    with (
+        patch.object(checker, "_MAX_REMOTE_CONFIG_BYTES", 10),
+        pytest.raises(checker.RemoteConfigError, match="larger than 10 bytes"),
+    ):
+        await checker._fetch_frigate_config(hass, entry)
+
+
+async def test_server_version_zwave_not_loaded_and_unparseable(hass: HomeAssistant) -> None:
+    """A Z-Wave entry in setup retry, or a version with no number, is unverified."""
+    retry = _zwave_entry(None, state=ConfigEntryState.SETUP_RETRY)
+    result = await _run_server_version(hass, [retry], integration="zwave_js", pattern="3.12.0")
+    assert result.detail.startswith("UNVERIFIED: zwave-js-server not loaded (setup_retry)")
+    result = await _run_server_version(hass, [_zwave_entry("dev-build")], integration="zwave_js", pattern="3.12.0")
+    assert result.detail.startswith("UNVERIFIED: zwave-js-server dev-build")
+
+
+def test_grep_text_stops_at_limit() -> None:
+    """The shared grep stops at the match limit it is given."""
+    import regex
+
+    from custom_components.upgrade_advisor.checker import _grep_text
+
+    matches, _, _ = _grep_text("x1\nx1\nx1\n", "f.yaml", regex.compile("x1"), None, None, 2)
+    assert matches == ["f.yaml:1: x1", "f.yaml:2: x1"]
+
+
+@pytest.mark.parametrize("header", ['"go2rtc":', "'go2rtc':", "go2rtc :"])
+def test_mask_to_section_quoted_keys(header: str) -> None:
+    """Quoted top-level keys are valid YAML and must be found."""
+    from custom_components.upgrade_advisor.checker import _mask_to_section
+
+    masked, found = _mask_to_section(f"mqtt:\n  host: x\n{header}\n  streams: {{}}\n", "go2rtc")
+    assert found
+    assert masked.split("\n")[3] == "  streams: {}"
+
+
+async def test_fetch_frigate_config_reads_every_chunk(hass: HomeAssistant, aioclient_mock) -> None:
+    """A body that arrives in pieces is read to EOF, not cut at the first chunk."""
+    from custom_components.upgrade_advisor import checker
+
+    chunks = [b'"mqtt:\\n', b"  host: x\\n", b'go2rtc:\\n  streams: {}\\n"', b""]
+
+    class _Stream:
+        async def read(self, _n: int) -> bytes:
+            return chunks.pop(0)
+
+    resp = MagicMock(status=200, content=_Stream())
+    get_ctx = MagicMock()
+    get_ctx.__aenter__ = AsyncMock(return_value=resp)
+    get_ctx.__aexit__ = AsyncMock(return_value=False)
+    session = MagicMock(get=MagicMock(return_value=get_ctx), close=AsyncMock())
+    entry = MagicMock()
+    entry.data = {"url": "http://frigate.local:5000"}
+    with patch.object(checker, "async_create_clientsession", return_value=session):
+        _, text = await checker._fetch_frigate_config(hass, entry)
+    assert text == "mqtt:\n  host: x\ngo2rtc:\n  streams: {}\n"
+
+
+async def test_remote_config_searches_every_server(hass: HomeAssistant) -> None:
+    """A clean first server does not hide an affected second one, and each is named."""
+    from custom_components.upgrade_advisor import checker
+
+    configs = {"Garage NVR": "record:\n  enabled: true\n", "House NVR": "genai:\n  provider: ollama\n"}
+
+    async def fake_fetch(_hass, entry):
+        return "frigate/config.yml", configs[entry.title]
+
+    task = CheckTask(check="grep_remote_config", title="GenAI", component="frigate", pattern="provider")
+    with (
+        patch.dict(checker._REMOTE_CONFIG_FETCHERS, {"frigate": fake_fetch}),
+        patch.object(hass.config_entries, "async_entries", return_value=[_entry("Garage NVR"), _entry("House NVR")]),
+    ):
+        result = await checker._check_grep_remote_config(hass, task)
+    assert result.passed is False
+    house = f"frigate/House_NVR-{_entry('House NVR').entry_id[:8]}/config.yml"
+    garage = f"frigate/Garage_NVR-{_entry('Garage NVR').entry_id[:8]}/config.yml"
+    assert f"{house}:2: provider: ollama" in result.detail
+    assert f"{garage} (3 lines)" in result.detail
+
+
+async def test_remote_config_unreadable_server_is_not_clean(hass: HomeAssistant) -> None:
+    """One server read clean and one unreachable is UNVERIFIED, naming both."""
+    from custom_components.upgrade_advisor import checker
+
+    async def fake_fetch(_hass, entry):
+        if entry.title == "House NVR":
+            raise checker.RemoteConfigError("login returned HTTP 401")
+        return "frigate/config.yml", "record:\n  enabled: true\n"
+
+    task = CheckTask(check="grep_remote_config", title="GenAI", component="frigate", pattern="provider")
+    with (
+        patch.dict(checker._REMOTE_CONFIG_FETCHERS, {"frigate": fake_fetch}),
+        patch.object(hass.config_entries, "async_entries", return_value=[_entry("Garage NVR"), _entry("House NVR")]),
+    ):
+        result = await checker._check_grep_remote_config(hass, task)
+    garage = f"frigate/Garage_NVR-{_entry('Garage NVR').entry_id[:8]}/config.yml"
+    assert result.detail == (
+        "UNVERIFIED: House NVR: could not read the config — login returned HTTP 401. "
+        f"Searched clean: {garage} (3 lines)."
+    )
+
+
+def _fetch_by_title(configs: dict):
+    async def fake_fetch(_hass, entry):
+        if isinstance(configs[entry.title], Exception):
+            raise configs[entry.title]
+        return "frigate/config.yml", configs[entry.title]
+
+    return fake_fetch
+
+
+async def _run_servers(hass: HomeAssistant, configs: dict, pattern: str = "provider") -> CheckResult:
+    from custom_components.upgrade_advisor import checker
+
+    task = CheckTask(check="grep_remote_config", title="GenAI", component="frigate", pattern=pattern)
+    with (
+        patch.dict(checker._REMOTE_CONFIG_FETCHERS, {"frigate": _fetch_by_title(configs)}),
+        patch.object(hass.config_entries, "async_entries", return_value=[_entry(t) for t in configs]),
+    ):
+        return await checker._check_grep_remote_config(hass, task)
+
+
+async def test_remote_config_labels_stay_distinct(hass: HomeAssistant) -> None:
+    """Titles that slug alike still give each server its own citation path."""
+    result = await _run_servers(hass, {"House NVR": "provider: a\n", "House_NVR": "provider: b\n"})
+    one = f"frigate/House_NVR-{_entry('House NVR').entry_id[:8]}/config.yml:1: provider: a"
+    two = f"frigate/House_NVR-{_entry('House_NVR').entry_id[:8]}/config.yml:1: provider: b"
+    assert one in result.detail
+    assert two in result.detail
+
+
+async def test_remote_config_each_server_has_its_own_budget(hass: HomeAssistant) -> None:
+    """A server with many hits neither uses up nor crowds out a later server's evidence."""
+    from custom_components.upgrade_advisor.checker import _MAX_MATCHES
+
+    busy = "provider: x\n" * (_MAX_MATCHES + 5)
+    result = await _run_servers(hass, {"Busy": busy, "Quiet": "a: 1\nprovider: y\n"})
+    quiet = f"frigate/Quiet-{_entry('Quiet').entry_id[:8]}/config.yml:2: provider: y"
+    assert quiet in result.detail
+    assert f"Found 'provider' in {_MAX_MATCHES + 1} bug-shaped location(s)" in result.detail
+    assert "... and 45 more in frigate/Busy-" in result.detail
+
+
+async def test_remote_config_matches_and_unreadable_keep_both(hass: HomeAssistant) -> None:
+    """Matches on one server and a read failure on another: evidence plus a NOT SEARCHED line."""
+    from custom_components.upgrade_advisor.checker import RemoteConfigError
+
+    result = await _run_servers(hass, {"Garage": "provider: x\n", "House": RemoteConfigError("HTTP 401")})
+    assert result.passed is False
+    assert "provider: x" in result.detail
+    assert "\nNOT SEARCHED — House: could not read the config — HTTP 401." in result.detail
+    assert not is_unverified(result)

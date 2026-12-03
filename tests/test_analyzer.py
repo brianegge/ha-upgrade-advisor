@@ -410,9 +410,10 @@ def test_verify_report_citations_marks_invented_lines() -> None:
     )
     annotated, unsupported = verify_report_citations(report, results)
     assert unsupported == ["automations.yaml:7"]
-    assert "automations.yaml:7: [UNVERIFIED — no check produced this line]" in annotated
+    assert "automations.yaml:7 [UNVERIFIED — no check produced this line]: hwaccel_args" in annotated
     assert "frigate/config.yml:42: hardware" in annotated
     assert "13:13:05" in annotated
+    assert verify_report_citations("", results) == ("", [])
 
 
 def test_planning_prompt_lists_remote_configs() -> None:
@@ -430,3 +431,24 @@ def test_planning_prompt_lists_remote_configs() -> None:
     assert "Available on this installation for: frigate" in prompt
     assert "EXTERNAL SERVER RULE" in prompt
     assert "KEY-NAME TOLERANCE" in prompt
+
+
+def test_verify_report_citations_without_trailing_colon() -> None:
+    """A bare `file:line` reference is checked too; host:port and versions are not citations."""
+    from custom_components.upgrade_advisor.analyzer import verify_report_citations
+
+    report = "See `automations.yaml:7` and frigate.local:5000 (v1.0.22), then packages/a.yaml:3."
+    annotated, unsupported = verify_report_citations(report, "  - packages/a.yaml:3: x")
+    assert unsupported == ["automations.yaml:7"]
+    assert "frigate.local:5000 (v1.0.22)" in annotated
+
+
+def test_summary_prompt_unverified_and_below_are_never_hidden() -> None:
+    """An UNVERIFIED check gets its own verdict and section; BELOW stays in Breaking Changes."""
+    from custom_components.upgrade_advisor.analyzer import SUMMARY_PROMPT
+
+    assert "an unverified check must never be hidden behind a safe verdict" in SUMMARY_PROMPT
+    assert "5. **Could not verify**" in SUMMARY_PROMPT
+    assert 'AND list every server named on that line under "Could not verify"' in SUMMARY_PROMPT
+    assert 'a "NOT SEARCHED —" line is also exempt' in SUMMARY_PROMPT
+    assert "`server_version` checks (per the VERSION CHECK RULE above)" in SUMMARY_PROMPT
