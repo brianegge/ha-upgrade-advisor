@@ -309,3 +309,46 @@ async def test_post_upgrade_fallback_does_not_count_unverified_version(hass: Hom
     assert coordinator.post_upgrade_status == "unknown"
     assert coordinator.post_upgrade_regressions == 0
     assert "UNVERIFIED: 'zwave_js' is not set up" in coordinator.post_upgrade_report
+
+
+async def _coordinator(hass: HomeAssistant):
+    entry = MockConfigEntry(domain=DOMAIN, title="Mock AI Agent", data=MOCK_CONFIG.copy(), unique_id=DOMAIN)
+    entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return hass.data[DOMAIN][entry.entry_id]["coordinator"]
+
+
+_PLAN_ZWAVE = (
+    '[{"check": "server_version", "title": "zwave-js-server 3.12.0+", "severity": "breaking",'
+    ' "integration": "zwave_js", "pattern": "3.12.0"}]'
+)
+
+
+async def _two_phase(coordinator, responses):
+    with patch("custom_components.upgrade_advisor.async_converse_with_agent", new=AsyncMock(side_effect=responses)):
+        return await coordinator._run_two_phase_analysis(
+            "agent", "Home Assistant Core", "Home Assistant", "2026.11.3", "2026.12.0", "notes", {}, "N/A"
+        )
+
+
+async def test_two_phase_marks_invented_citation(hass: HomeAssistant, caplog) -> None:
+    """A file:line in the summary that no check produced is marked in the report and logged."""
+    coordinator = await _coordinator(hass)
+    summary = (
+        "## Home Assistant 2026.11.3 → 2026.12.0\n"
+        "- `automations.yaml:7: hwaccel_args: preset-vaapi` — likely affected\n\n"
+        "RISK_LEVEL: Low\nBREAKING_CHANGES: 0"
+    )
+    result = await _two_phase(coordinator, [_PLAN_ZWAVE, summary])
+    assert "automations.yaml:7: [UNVERIFIED — no check produced this line]" in result.report
+    assert "report cited 1 line(s) no check produced: automations.yaml:7" in caplog.text
+
+
+async def test_two_phase_fallback_does_not_count_unverified(hass: HomeAssistant) -> None:
+    """When the summary fails, an UNVERIFIED version check is not a breaking change."""
+    coordinator = await _coordinator(hass)
+    result = await _two_phase(coordinator, [_PLAN_ZWAVE, RuntimeError("agent down")])
+    assert "UNVERIFIED: 'zwave_js' is not set up" in result.report
+    assert result.breaking_change_count == 0
+    assert result.risk_level == "low"

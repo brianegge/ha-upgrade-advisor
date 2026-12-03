@@ -413,6 +413,7 @@ def test_verify_report_citations_marks_invented_lines() -> None:
     assert "automations.yaml:7: [UNVERIFIED — no check produced this line]" in annotated
     assert "frigate/config.yml:42: hardware" in annotated
     assert "13:13:05" in annotated
+    assert verify_report_citations("", results) == ("", [])
 
 
 def test_planning_prompt_lists_remote_configs() -> None:
