@@ -124,9 +124,14 @@ or use `entity_count` with both `integration` and `domain` set.
 
 4. `backup_recent` — Verify a recent backup exists
 
-5. `service_exists` — Check if a specific service exists
-   Params: `pattern` (e.g. "light.turn_on")
-   Use for: verifying services that may be renamed or removed
+5. `service_exists` — Check that services exist on this installation NOW
+   Params: `pattern` — one or more literal `domain.service` names, \
+   comma-separated (e.g. "light.turn_on, light.toggle"). NOT a regex.
+   Use for: confirming that a service the release renames or removes is \
+   present today, so the change applies here. The check runs BEFORE the \
+   upgrade: a service the new version adds, or the new name of a renamed \
+   service, does not exist yet — never check for it. Severity: "warning", \
+   never "breaking" — a service missing now is not caused by the release.
 
 6. `server_version` — Compare the version of the EXTERNAL server or app \
    an integration talks to (not HA itself) with a minimum
@@ -195,8 +200,9 @@ JSON array of check objects with these fields:
 - `title`: short description
 - `severity`: "breaking", "warning", or "post_upgrade"
 - `context`: why this matters (include the PR number or link from release notes if available)
-- `pattern`: regex (for grep_config, automation_references, service_exists); \
-  minimum version (for server_version)
+- `pattern`: regex (for grep_config, automation_references); literal \
+  comma-separated `domain.service` names (for service_exists); minimum \
+  version (for server_version)
 - `unaffected_shape`: optional regex for grep_config/grep_remote_config — \
   lines matching this are filtered out as benign
 - `component`: integration domain whose own config to search \
@@ -340,6 +346,13 @@ upgrading". Include an item ONLY if:
   that specific device or entity type exists in this installation.
 NEVER write a conditional item: if the line would need "if you have/use \
 X", the condition was not verified and the item MUST be omitted.
+
+SERVICE CHECK RULE — a failed `service_exists` check ([service_exists]) \
+means the service is missing NOW, before the upgrade. That is the current \
+state of this installation, not a change the release makes: never list it \
+under Breaking Changes and never count it in BREAKING_CHANGES. Mention it \
+at most once, under Action Required, as a current problem naming the \
+missing services from the detail. A passing one is a non-finding.
 
 VERSION CHECK RULE — `server_version` results compare versions; they have \
 no matched lines, so the GROUNDING and MECHANICAL rules do not apply to \
