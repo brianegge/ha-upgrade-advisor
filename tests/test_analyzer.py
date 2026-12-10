@@ -452,3 +452,13 @@ def test_summary_prompt_unverified_and_below_are_never_hidden() -> None:
     assert 'AND list every server named on that line under "Could not verify"' in SUMMARY_PROMPT
     assert 'a "NOT SEARCHED —" line is also exempt' in SUMMARY_PROMPT
     assert "`server_version` checks (per the VERSION CHECK RULE above)" in SUMMARY_PROMPT
+
+
+def test_prompts_describe_service_exists_as_literal_names() -> None:
+    """service_exists takes names, not a regex; a missing service is never called breaking."""
+    from custom_components.upgrade_advisor.analyzer import PLANNING_PROMPT, SUMMARY_PROMPT
+
+    assert 'comma-separated (e.g. "light.turn_on, light.toggle"). NOT a regex.' in PLANNING_PROMPT
+    assert "regex (for grep_config, automation_references); literal" in PLANNING_PROMPT
+    assert "SERVICE CHECK RULE" in SUMMARY_PROMPT
+    assert "never list it under Breaking Changes" in " ".join(SUMMARY_PROMPT.split())

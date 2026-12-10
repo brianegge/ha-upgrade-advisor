@@ -43,6 +43,7 @@ from .checker import (
     check_result_to_dict,
     check_task_from_dict,
     check_task_to_dict,
+    counts_as_breaking,
     format_check_results,
     is_unverified,
     parse_check_tasks,
@@ -367,9 +368,9 @@ class UpgradeAdvisorCoordinator:
         except Exception:
             # If summary fails, use the raw check results as the report
             _LOGGER.exception("Phase 3 failed, using raw check results")
-            # An unverified version check is not a breaking change (the
-            # summary prompt's VERSION CHECK RULE), so it does not count here.
-            failed_count = sum(1 for r in check_results if not r.passed and not is_unverified(r))
+            # Unverified checks and missing-now services are not breaking
+            # changes (the summary prompt's UNVERIFIED and SERVICE CHECK rules).
+            failed_count = sum(1 for r in check_results if counts_as_breaking(r))
             return AnalysisResult(
                 report=(
                     f"# {component_name} {current_version} → {target_version}"

@@ -1440,3 +1440,98 @@ async def test_remote_config_matches_and_unreadable_keep_both(hass: HomeAssistan
     assert "provider: x" in result.detail
     assert "\nNOT SEARCHED — House: could not read the config — HTTP 401." in result.detail
     assert not is_unverified(result)
+
+
+# --- service_exists ---------------------------------------------------------
+
+_CORE = ("turn_on", "turn_off", "toggle", "restart", "reload_config_entry")
+
+
+async def _run_service(hass: HomeAssistant, pattern: str, register=_CORE) -> CheckResult:
+    from custom_components.upgrade_advisor.checker import _check_service_exists
+
+    for name in register:
+        hass.services.async_register("homeassistant_test", name, lambda call: None)
+    hass.services.async_register("light", "turn_on", lambda call: None)
+    return await _check_service_exists(hass, CheckTask(check="service_exists", title="svc", pattern=pattern))
+
+
+async def test_service_exists_single(hass: HomeAssistant) -> None:
+    result = await _run_service(hass, "light.turn_on")
+    assert result.passed is True
+    assert result.detail == "Service exists: light.turn_on."
+
+
+async def test_service_exists_comma_list(hass: HomeAssistant) -> None:
+    result = await _run_service(hass, "homeassistant_test.turn_on, homeassistant_test.toggle light.turn_on")
+    assert result.passed is True
+    assert result.detail.startswith("All services exist: homeassistant_test.turn_on")
+
+
+async def test_service_exists_alternation_regex_from_the_report(hass: HomeAssistant) -> None:
+    """The planner's regex is expanded and every service it names must exist."""
+    pattern = r"homeassistant_test\.(turn_on|turn_off|toggle|restart|reload_config_entry)"
+    result = await _run_service(hass, pattern)
+    assert result.passed is True
+    assert "homeassistant_test.reload_config_entry" in result.detail
+
+
+async def test_service_exists_alternation_needs_every_service(hass: HomeAssistant) -> None:
+    """One of five present is not enough: the missing ones are named."""
+    result = await _run_service(hass, r"homeassistant_test\.(turn_on|turn_off)", register=("turn_on",))
+    assert result.passed is False
+    assert result.detail == (
+        "Missing on this installation now: homeassistant_test.turn_off. Present: homeassistant_test.turn_on."
+    )
+
+
+async def test_service_exists_general_regex(hass: HomeAssistant) -> None:
+    """A regex that is not a simple alternation passes if any service fullmatches it."""
+    assert (await _run_service(hass, r"homeassistant_test\.turn_o.+")).passed is True
+    result = await _run_service(hass, r"homeassistant_test\.no_such_.+")
+    assert result.passed is False
+    assert result.detail.startswith("No registered service matches")
+
+
+async def test_service_exists_missing(hass: HomeAssistant) -> None:
+    result = await _run_service(hass, "light.turn_on, light.removed_service")
+    assert result.passed is False
+    assert result.detail == "Missing on this installation now: light.removed_service. Present: light.turn_on."
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("", "UNVERIFIED: no service specified."),
+        ("light", "UNVERIFIED: not a domain.service name: light."),
+        (r"light\.(turn_on", "UNVERIFIED: service pattern 'light\\\\.(turn_on' cannot be used (invalid regex"),
+    ],
+)
+async def test_service_exists_unusable_pattern(hass: HomeAssistant, pattern: str, expected: str) -> None:
+    """An empty, non-service or invalid pattern is unverified, never 'does not exist'."""
+    result = await _run_service(hass, pattern)
+    assert result.passed is False
+    assert result.detail.startswith(expected)
+    assert is_unverified(result)
+
+
+def test_parse_check_tasks_service_exists_never_breaking() -> None:
+    """A breaking-tagged service_exists check is downgraded to a warning."""
+    tasks = parse_check_tasks(
+        '[{"check": "service_exists", "severity": "breaking", "pattern": "light.turn_on"},'
+        ' {"check": "grep_config", "severity": "breaking", "pattern": "x1"}]'
+    )
+    assert [t.severity for t in tasks] == ["warning", "breaking"]
+
+
+def test_counts_as_breaking() -> None:
+    """Missing-now services and unverified checks do not count as breaking changes."""
+    from custom_components.upgrade_advisor.checker import counts_as_breaking
+
+    def r(check_id: str, passed: bool, detail: str) -> CheckResult:
+        return CheckResult(check_id=check_id, title="t", passed=passed, detail=detail)
+
+    assert not counts_as_breaking(r("service_exists", False, "Missing on this installation now: a.b."))
+    assert not counts_as_breaking(r("service_exists", False, "UNVERIFIED: no service specified."))
+    assert not counts_as_breaking(r("grep_config", True, "Searched"))
+    assert counts_as_breaking(r("grep_config", False, "Found 'x' in 1 bug-shaped location(s)"))

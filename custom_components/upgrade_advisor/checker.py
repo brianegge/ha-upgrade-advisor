@@ -108,6 +108,12 @@ def parse_check_tasks(raw_json: str) -> list[CheckTask]:
         if not isinstance(item, dict):
             continue
         check = _as_str(item.get("check")) or "unknown"
+        severity = _as_str(item.get("severity")) or "info"
+        # A service_exists check runs before the upgrade, so a failure means
+        # the service is missing now — never a breaking change in the release.
+        # The prompt says so; this holds it when the planner disagrees.
+        if check == "service_exists" and severity == "breaking":
+            severity = "warning"
         pattern = item.get("pattern")
         # A server_version minimum written as a JSON number has already lost
         # information (3.10 parses as 3.1), so drop it: the check then reports
@@ -121,7 +127,7 @@ def parse_check_tasks(raw_json: str) -> list[CheckTask]:
             CheckTask(
                 check=check,
                 title=strip_markup(_as_str(item.get("title")) or f"Check {i + 1}"),
-                severity=_as_str(item.get("severity")) or "info",
+                severity=severity,
                 context=strip_markup(_as_str(item.get("context"))),
                 if_found=strip_markup(_as_str(item.get("if_found"))),
                 if_not_found=strip_markup(_as_str(item.get("if_not_found"))),
@@ -1129,28 +1135,92 @@ async def _check_backup_recent(hass: HomeAssistant, task: CheckTask) -> CheckRes
     )
 
 
+# A literal service name: domain.service.
+_SERVICE_NAME = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+")
+# Characters that mark a pattern as a regex rather than a list of names.
+_REGEX_META = re.compile(r"[\\^$*+?()\[\]{}|]")
+# One alternation group between literal text, e.g. homeassistant\.(turn_on|turn_off)
+# or light\.(?:turn_on|toggle). Expanded to the names it lists, so each one is
+# required rather than any one of them being enough.
+_ALTERNATION = re.compile(r"([\w\\.]*)\((?:\?:)?([\w]+(?:\|[\w]+)+)\)([\w\\.]*)")
+_MAX_SERVICES_SHOWN = 20
+
+
+def _expand_alternation(pattern: str) -> list[str] | None:
+    """Expand `prefix(a|b|c)suffix` into literal service names, or None if it is not that shape."""
+    match = _ALTERNATION.fullmatch(pattern.strip().strip("^$"))
+    if not match:
+        return None
+    prefix, options, suffix = (part.replace("\\.", ".") for part in match.groups())
+    if "\\" in prefix + suffix:
+        return None
+    names = [f"{prefix}{option}{suffix}" for option in options.split("|")]
+    return names if all(_SERVICE_NAME.fullmatch(name) for name in names) else None
+
+
+def _service_names(hass: HomeAssistant) -> list[str]:
+    """Every registered service as domain.service."""
+    return sorted(
+        f"{domain}.{service}" for domain, services in hass.services.async_services().items() for service in services
+    )
+
+
+def _shorten(names: list[str]) -> str:
+    shown = ", ".join(names[:_MAX_SERVICES_SHOWN])
+    more = f" and {len(names) - _MAX_SERVICES_SHOWN} more" if len(names) > _MAX_SERVICES_SHOWN else ""
+    return f"{shown}{more}"
+
+
 async def _check_service_exists(hass: HomeAssistant, task: CheckTask) -> CheckResult:
-    """Check if a specific service exists."""
-    pattern = task.pattern
-    if not pattern or "." not in pattern:
+    r"""Check that services exist on this installation.
+
+    `pattern` is one or more literal `domain.service` names separated by commas
+    or whitespace. The planner has also been seen writing a regex
+    (`homeassistant\.(turn_on|turn_off|toggle)`), so a pattern with regex
+    syntax is accepted too: a single alternation group is expanded and every
+    name in it must exist; any other regex passes if it fullmatches at least
+    one registered service. A pattern that cannot be used is UNVERIFIED, never
+    "does not exist".
+    """
+
+    def result(passed: bool, detail: str) -> CheckResult:
         return CheckResult(
-            check_id="service_exists",
-            title=task.title,
-            passed=True,
-            detail="No service specified",
-            severity=task.severity,
+            check_id="service_exists", title=task.title, passed=passed, detail=detail, severity=task.severity
         )
 
-    domain, service = pattern.split(".", 1)
-    exists = hass.services.has_service(domain, service)
+    pattern = task.pattern.strip()
+    if not pattern:
+        return result(False, "UNVERIFIED: no service specified.")
 
-    return CheckResult(
-        check_id="service_exists",
-        title=task.title,
-        passed=exists,
-        detail=f"Service '{pattern}' {'exists' if exists else 'does not exist'}",
-        severity=task.severity,
-    )
+    names: list[str] | None
+    if _REGEX_META.search(pattern):
+        names = _expand_alternation(pattern)
+        if names is None:
+            rejection = validate_check_pattern(pattern)
+            if rejection:
+                return result(False, f"UNVERIFIED: service pattern {pattern!r} cannot be used ({rejection}).")
+            compiled = regex.compile(pattern)
+            try:
+                matched = [n for n in _service_names(hass) if compiled.fullmatch(n, timeout=_REGEX_TIMEOUT_SECONDS)]
+            except TimeoutError:
+                return result(False, f"UNVERIFIED: service pattern {pattern!r} timed out.")
+            if matched:
+                return result(True, f"Services matching {pattern!r} exist: {_shorten(matched)}.")
+            return result(False, f"No registered service matches {pattern!r}.")
+    else:
+        names = [n for n in re.split(r"[,\s]+", pattern) if n]
+        bad = [n for n in names if not _SERVICE_NAME.fullmatch(n)]
+        if bad:
+            return result(False, f"UNVERIFIED: not a domain.service name: {', '.join(bad)}.")
+
+    existing = [n for n in names if hass.services.has_service(*n.split(".", 1))]
+    missing = [n for n in names if n not in existing]
+    if not missing:
+        noun = "Service" if len(names) == 1 else "All services"
+        verb = "exists" if len(names) == 1 else "exist"
+        return result(True, f"{noun} {verb}: {_shorten(existing)}.")
+    present = f" Present: {_shorten(existing)}." if existing else ""
+    return result(False, f"Missing on this installation now: {_shorten(missing)}.{present}")
 
 
 async def _check_entity_count(hass: HomeAssistant, task: CheckTask) -> CheckResult:
@@ -1383,6 +1453,15 @@ async def _check_server_version(hass: HomeAssistant, task: CheckTask) -> CheckRe
         missing = "; ".join(_describe_found(name, item) for item in unknown)
         return result(False, f"UNVERIFIED: {missing}. Running {running}; required {required_text}.")
     return result(True, f"OK: running {running}, which meets the required {required_text}.")
+
+
+def counts_as_breaking(result: CheckResult) -> bool:
+    """Whether a pre-upgrade result is a breaking change for the raw fallback count.
+
+    Unverified checks reached no verdict, and a failed service_exists check
+    describes the installation as it is now (see the SERVICE CHECK RULE).
+    """
+    return not result.passed and not is_unverified(result) and result.check_id != "service_exists"
 
 
 def is_unverified(result: CheckResult) -> bool:
